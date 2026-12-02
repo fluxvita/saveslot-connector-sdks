@@ -1,0 +1,115 @@
+{
+  "platform": "ios",
+  "displayName": "iOS",
+  "prompts": [
+    {
+      "name": "package",
+      "flag": "--bundle-id",
+      "message": "Bundle identifier (the app's ID on iOS and in the App Store)",
+      "label": "Bundle ID",
+      "default": "com.example.{{projectPackage}}",
+      "validate": "bundleId"
+    },
+    {
+      "name": "target",
+      "flag": "--target",
+      "message": "Xcode target name (also the app's Swift module)",
+      "label": "Target",
+      "default": "{{projectName}}",
+      "validate": "swiftIdentifier"
+    },
+    {
+      "name": "deploymentTarget",
+      "flag": "--deployment-target",
+      "message": "Minimum iOS version (IPHONEOS_DEPLOYMENT_TARGET), 16.0 or above",
+      "label": "iOS",
+      "default": "16.0",
+      "validate": "^(1[6-9]|[2-9][0-9])\\.[0-9]$",
+      "advanced": true
+    },
+    {
+      "name": "teamId",
+      "flag": "--team-id",
+      "message": "Development team ID, to sign for a device (10 letters or digits; empty to set it later)",
+      "label": "Team ID",
+      "default": "",
+      "validate": "^([A-Z0-9]{10})?$",
+      "advanced": true
+    }
+  ],
+  "template": {
+    "include": ["App/**"],
+    "exclude": ["**/xcuserdata/**", "**/build/**", "**/DerivedData/**", "**/.DS_Store"]
+  },
+  "replace": [
+    {
+      "files": ["App/Demo.xcodeproj/project.pbxproj"],
+      "from": "relativePath = ..;",
+      "to": "relativePath = \"../node_modules/{{packageName}}\";"
+    },
+    {
+      "files": ["App/Demo.xcodeproj/project.pbxproj"],
+      "from": "XCLocalSwiftPackageReference \"..\"",
+      "to": "XCLocalSwiftPackageReference \"../node_modules/{{packageName}}\""
+    },
+    {
+      "files": [
+        "App/Demo.xcodeproj/project.pbxproj",
+        "App/Demo.xcodeproj/xcshareddata/xcschemes/Demo.xcscheme"
+      ],
+      "from": "Demo",
+      "to": "{{target}}"
+    },
+    {
+      "files": ["App/Config/Project.xcconfig"],
+      "from": "PRODUCT_BUNDLE_IDENTIFIER = com.example.demo",
+      "to": "PRODUCT_BUNDLE_IDENTIFIER = {{package}}"
+    },
+    {
+      "files": ["App/Config/Project.xcconfig"],
+      "from": "INFOPLIST_KEY_CFBundleDisplayName = Saveslot Demo",
+      "to": "INFOPLIST_KEY_CFBundleDisplayName = {{displayName}}"
+    },
+    {
+      "files": ["App/Config/Project.xcconfig"],
+      "from": "IPHONEOS_DEPLOYMENT_TARGET = 16.0",
+      "to": "IPHONEOS_DEPLOYMENT_TARGET = {{deploymentTarget}}"
+    },
+    {
+      "files": ["App/Config/Project.xcconfig"],
+      "from": "DEVELOPMENT_TEAM =",
+      "to": "DEVELOPMENT_TEAM = {{teamId}}"
+    },
+    {
+      "files": ["App/Demo/DemoApp.swift"],
+      "from": "id: \"com.example.demo\"",
+      "to": "id: \"{{connectorId}}\""
+    },
+    {
+      "files": ["App/Demo/DemoApp.swift"],
+      "from": "publisher: \"Example\"",
+      "to": "publisher: \"{{publisher}}\""
+    }
+  ],
+  "rename": [
+    {
+      "from": "App/Demo",
+      "to": "App/{{target}}"
+    },
+    {
+      "from": "App/Demo.xcodeproj",
+      "to": "App/{{target}}.xcodeproj"
+    },
+    {
+      "from": "App/{{target}}.xcodeproj/xcshareddata/xcschemes/Demo.xcscheme",
+      "to": "App/{{target}}.xcodeproj/xcshareddata/xcschemes/{{target}}.xcscheme"
+    }
+  ],
+  "gitignore": ["xcuserdata/", "build/", "DerivedData/", ".build/", ".swiftpm/", ".DS_Store"],
+  "next": [
+    "cd {{dir}}",
+    "Open App/{{target}}.xcodeproj in Xcode",
+    "Declare your slot in App/{{target}}/DemoProvider.swift",
+    "Build settings (bundle ID, iOS version, signing team, …) are in App/Config/Project.xcconfig"
+  ]
+}

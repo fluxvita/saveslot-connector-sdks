@@ -1,0 +1,898 @@
+package com.fluxvita.saveslot.connector
+
+// `ConnectorClient` against a fake service, as connector-ts's connector-client.test.ts. The fake
+// refuses what today's service refuses (a draft with `base_version` or `aliases`: 501
+// `not_in_this_version`), lists tables with `kind` `base` and their source key, replays a write
+// sent again under its key (and refuses other content under it as `invalid_argument` /
+// `idempotency_key_reuse`). Writes by source key end as the real service's would for a row nobody
+// else touched (created the first time, unchanged when the same, updated when not), or as `byKey`
+// says for a key. `changes` rewrites its answers on a path, as a later service would give them.
+
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.net.URLDecoder
+
+private val MANIFEST =
+    ConnectorManifest(
+        id = "com.example.mail",
+        name = "Mail",
+        description = "Messages from a mailbox.",
+        logo = "https://example.com/mail.png",
+        version = "1.2.0",
+        publisher = "Example",
+        platforms = listOf(ConnectorPlatform.CLOUD),
+    )
+
+private val MESSAGES =
+    TableDefinition(
+        name = "messages",
+        description = "One message received",
+        time = TableTime.Event("received_at"),
+        fields =
+            listOf(
+                FieldDefinition("message_id", FieldType.TEXT, "The Message-ID", required = true),
+                FieldDefinition("received_at", FieldType.ZONED_DATETIME, "When received", required = true),
+                FieldDefinition("subject", FieldType.TEXT, "The subject"),
+            ),
+    )
+
+private val NOTES =
+    TableDefinition(
+        name = "notes",
+        description = "A note about the mailbox",
+        time = TableTime.None,
+        fields = listOf(FieldDefinition("text", FieldType.TEXT, "The note")),
+    )
+
+private class MailProvider(
+    private val tables: List<TableDefinition> = listOf(MESSAGES, NOTES),
+) : ConnectorProvider {
+    override fun defineSchema(schema: SchemaBuilder): SchemaBuilder {
+        schema.addSlot("mail", "Asia/Shanghai")
+        tables.forEach { schema.addTable(it) }
+        return schema
+    }
+}
+
+private class SchemaOf(
+    private val define: (SchemaBuilder) -> SchemaBuilder,
+) : ConnectorProvider {
+    override fun defineSchema(schema: SchemaBuilder) = define(schema)
+}
+
+private class MailMessage(
+    private val id: String,
+    private val subject: String,
+) : SlotRecord() {
+    override fun table() = "messages"
+
+    override fun fields() =
+        mapOf(
+            "message_id" to id,
+            "received_at" to "2026-11-18T09:00:00+08:00[Asia/Shanghai]",
+            "subject" to subject,
+        )
+}
+
+private class Note(
+    text: String,
+    extra: Map<String, Any?> = emptyMap(),
+) : SlotRecord() {
+    private val fields = linkedMapOf<String, Any?>("text" to text).apply { putAll(extra) }
+
+    override fun table() = "notes"
+
+    override fun fields() = fields
+}
+
+private data class FakeTable(
+    val table: String,
+    val fields: List<String>,
+    val externalKey: List<String>? = null,
+)
+
+private data class SlotState(
+    val sv: Int,
+    val tables: List<FakeTable>,
+)
+
+private fun mailState() =
+    SlotState(
+        sv = 3,
+        tables =
+            listOf(
+                FakeTable("messages", listOf("message_id", "received_at", "subject")),
+                FakeTable("notes", listOf("text")),
+            ),
+    )
+
+/** A service holding at most the slot `mail`, as `state` says; a draft can only create it. */
+private class FakeService(
+    state: SlotState?,
+    private val draftOutcome: String = "applied",
+    statuses: List<Int> = emptyList(),
+    /** How a write by this source key (its `external_key`) ends, other than by comparison. */
+    private val byKey: Map<JsonElement, String> = emptyMap(),
+    /** Answers to a path as a later service gives them. */
+    private val changes: Map<String, (JsonObject) -> JsonObject> = emptyMap(),
+) {
+    private var slot = state
+    private val statuses = ArrayDeque(statuses)
+    private val keys = mutableMapOf<String, Pair<String, String>>()
+
+    /** Per table and source key: the `set` last delivered. */
+    private val delivered = mutableMapOf<JsonElement, JsonElement?>()
+    val seen = mutableListOf<Seen>()
+    val http = fakeHttp(seen) { answer(it) }
+
+    private fun answer(req: Seen): Answer {
+        val answer = route(req)
+        val change = changes[req.path.substringBefore("?")]
+        if (change == null || answer !is Answer.Reply || answer.status != 200) return answer
+        return answer.copy(body = change(json(answer.body!!).jsonObject).toString())
+    }
+
+    fun posts() = seen.filter { it.method == "POST" }
+
+    private fun later(param: String) = reply(501, """{"error":{"code":"not_in_this_version","param":"$param","message":"$param"}}""")
+
+    private fun route(req: Seen): Answer {
+        val status = statuses.removeFirstOrNull()
+        if (status != null && status != 200) {
+            return reply(status, """{"error":{"code":"unauthenticated","message":"not valid"}}""")
+        }
+        val path = req.path.substringBefore("?")
+        val current = slot
+        if (path == "/v1/slots/mail") {
+            if (current == null) return reply(404, """{"error":{"code":"not_found"}}""")
+            val tables = current.tables.joinToString(",") { """{"table":"${it.table}","kind":"base","description":""}""" }
+            return reply(
+                200,
+                """{"level":"list","total":1,"slots":[{"slot":"mail","slot_id":"sl_mail","sv":${current.sv},"timezone":"Asia/Shanghai","tables":[$tables]}]}""",
+            )
+        }
+        if (path == "/v1/slots/mail/tables" && current != null) {
+            val names = URLDecoder.decode(req.path.substringAfter("tables="), "UTF-8").split(",")
+            val tables = names.map { n -> current.tables.find { it.table == n } }
+            if (tables.any { it == null }) return reply(404, """{"error":{"code":"unknown_table"}}""")
+            val listed =
+                tables.joinToString(",") { t ->
+                    val fields = t!!.fields.joinToString(",") { """{"name":"$it","type":"text","description":"$it"}""" }
+                    val key = t.externalKey?.let { k -> ""","external_key":[${k.joinToString(",") { "\"$it\"" }}]""" } ?: ""
+                    """{"table":"${t.table}","slot":"mail","sv":${current.sv},"timezone":"Asia/Shanghai","kind":"base","description":"","fields":[$fields]$key}"""
+                }
+            return reply(200, """{"level":"table","tables":[$listed]}""")
+        }
+        if (path == "/v1/drafts") {
+            val document = req.body!!.jsonObject["document"]!!.jsonObject
+            if (document["base_version"] != JsonNull) return later("base_version")
+            val listed = document["tables"]!!.jsonArray.map { it.jsonObject }
+            for ((i, t) in listed.withIndex()) {
+                if ("aliases" in t) return later("tables/$i/aliases")
+            }
+            if (draftOutcome == "applied") {
+                slot =
+                    SlotState(
+                        sv = 1,
+                        tables =
+                            listed.map { t ->
+                                FakeTable(
+                                    t["name"]!!.jsonPrimitive.content,
+                                    t["fields"]!!.jsonArray.map { it.jsonObject["name"]!!.jsonPrimitive.content },
+                                    (t["external_key"] as? JsonArray)?.map { it.jsonPrimitive.content },
+                                )
+                            },
+                    )
+            }
+            val sv = if (draftOutcome == "applied") ""","sv":1""" else ""
+            return reply(200, """{"draft":"dr_1","slot":"mail","slot_id":"sl_mail","target_sv":1,"outcome":"$draftOutcome"$sv}""")
+        }
+        if (path == "/v1/writes") {
+            val key = req.headers["idempotency-key"] ?: ""
+            val done = keys[key]
+            if (done != null && done.first != req.raw) {
+                return reply(
+                    400,
+                    """{"error":{"code":"invalid_argument","reason":"idempotency_key_reuse","message":"the idempotency key was used with another request"}}""",
+                )
+            }
+            if (done != null) return reply(200, done.second.dropLast(1) + ""","replayed":true}""")
+            val keyed = req.body!!.jsonObject["ops"]!!.jsonArray.map { it.jsonObject }.filter { "external_key" in it }
+            val summary = linkedMapOf("created" to 0, "updated" to 0, "unchanged" to 0, "pending" to 0, "skipped" to 0)
+            val outcomes =
+                keyed.map { op ->
+                    val at = JsonArray(listOf(op["table"]!!, op["external_key"]!!))
+                    val outcome =
+                        byKey[op["external_key"]!!]
+                            ?: when {
+                                at !in delivered -> "created"
+                                delivered[at] == op["set"] -> "unchanged"
+                                else -> "updated"
+                            }
+                    if (outcome != "skipped" && outcome != "pending") delivered[at] = op["set"]
+                    summary[outcome] = summary.getValue(outcome) + 1
+                    """{"outcome":"$outcome"}"""
+                }
+            val status = if (summary.getValue("pending") > 0) "pending" else "saved"
+            val pending = (0 until summary.getValue("pending")).joinToString(",") { """{"item":"it_$it"}""" }
+            val ops = if (keyed.isEmpty()) "" else outcomes.joinToString(",")
+            val counted =
+                if (keyed.isEmpty()) {
+                    ""
+                } else {
+                    ""","external_key_summary":{${summary.entries.joinToString(",") { "\"${it.key}\":${it.value}" }}}"""
+                }
+            val receipt = """{"status":"$status","sv":${current?.sv},"ops":[$ops],"pending":[$pending]$counted}"""
+            keys[key] = (req.raw ?: "") to receipt
+            return reply(200, receipt)
+        }
+        return reply(404, """{"error":{"code":"not_found","message":"no such thing"}}""")
+    }
+}
+
+private fun base(
+    service: FakeService? = null,
+    provider: ConnectorProvider = MailProvider(),
+): ConnectorClientBuilder =
+    ConnectorClient
+        .builder()
+        .setManifest(MANIFEST)
+        .setCredential("sk_conn_fictional")
+        .setBaseUrl("https://saveslot.example.com")
+        .setProvider(provider)
+        .setSleep {}
+        .apply { service?.let { setHttpClient(it.http) } }
+
+private fun caught(f: suspend () -> Unit): SaveslotException? =
+    try {
+        runBlocking { f() }
+        null
+    } catch (e: SaveslotException) {
+        e
+    }
+
+private fun json(text: String) = Json.parseToJsonElement(text)
+
+class ConnectorClientTest {
+    @Before
+    fun reset() = ConnectorClient.reset()
+
+    // builder
+
+    @Test
+    fun `builds and keeps a copy of the manifest`() {
+        val sdk = base().build()
+        assertEquals(MANIFEST, sdk.manifest)
+        assertFalse(sdk.initialized)
+    }
+
+    @Test
+    fun `refuses to build without a valid setting, naming it`() {
+        val cases: List<Pair<String, () -> ConnectorClientBuilder>> =
+            listOf(
+                "manifest" to { ConnectorClient.builder().setCredential("c").setBaseUrl("https://x") },
+                "credential" to { base().setCredential("") },
+                "baseUrl" to { base().setBaseUrl("") },
+                "provider" to { ConnectorClient.builder().setManifest(MANIFEST).setCredential("c").setBaseUrl("https://x") },
+                "manifest.name" to { base().setManifest(MANIFEST.copy(name = " ")) },
+                "manifest.platforms" to { base().setManifest(MANIFEST.copy(platforms = emptyList())) },
+                "manifest.platforms" to {
+                    base().setManifest(MANIFEST.copy(platforms = listOf(ConnectorPlatform.IOS, ConnectorPlatform.IOS)))
+                },
+                "manifest.packages.android" to {
+                    base().setManifest(
+                        MANIFEST.copy(
+                            platforms = listOf(ConnectorPlatform.IOS, ConnectorPlatform.ANDROID),
+                            packages = mapOf(ConnectorPlatform.IOS to "https://apps.apple.com/app/id000"),
+                        ),
+                    )
+                },
+                "manifest.packages.flutter" to {
+                    base().setManifest(MANIFEST.copy(packages = mapOf(ConnectorPlatform.FLUTTER to "com.example.mail")))
+                },
+                "headers.Authorization" to { base().setHeaders(mapOf("Authorization" to "Bearer other")) },
+                "headers.idempotency-key" to { base().setHeaders(mapOf("idempotency-key" to "k")) },
+                "retries" to { base().setRetries(ConnectorClient.MAX_RETRIES + 1) },
+                "retries" to { base().setRetries(-1) },
+                "timeout" to { base().setTimeout(0) },
+            )
+        for ((field, make) in cases) {
+            ConnectorClient.reset()
+            val error = caught { make().build() }
+            assertEquals(field, "invalid_config", error?.code)
+            assertEquals(field, mapOf("field" to field), error?.details)
+        }
+    }
+
+    @Test
+    fun `keeps a package address for each mobile platform`() {
+        val sdk =
+            base()
+                .setManifest(
+                    MANIFEST.copy(
+                        platforms = listOf(ConnectorPlatform.IOS, ConnectorPlatform.ANDROID),
+                        packages =
+                            mapOf(
+                                ConnectorPlatform.IOS to "https://apps.apple.com/app/id000",
+                                ConnectorPlatform.ANDROID to "com.example.mail",
+                            ),
+                    ),
+                ).build()
+        assertEquals(listOf(ConnectorPlatform.IOS, ConnectorPlatform.ANDROID), sdk.manifest.platforms)
+        assertEquals(
+            mapOf(ConnectorPlatform.IOS to "https://apps.apple.com/app/id000", ConnectorPlatform.ANDROID to "com.example.mail"),
+            sdk.manifest.packages,
+        )
+    }
+
+    @Test
+    fun `has the platforms the service knows, in a fixed order`() {
+        assertEquals(listOf("cloud", "ios", "android", "flutter", "react_native"), ConnectorPlatform.entries.map { it.value })
+    }
+
+    @Test
+    fun `builds one instance, reached from anywhere with with()`() {
+        assertEquals("not_built", caught { ConnectorClient.with() }?.code)
+        val sdk = base().build()
+        assertSame(sdk, ConnectorClient.with())
+        assertEquals("already_built", caught { base().build() }?.code)
+        ConnectorClient.reset()
+        assertNotSame(sdk, base().build())
+    }
+
+    @Test
+    fun `refuses a credential a token cannot be, without quoting it`() {
+        for (credential in listOf("slt_secret\nline2", "slt_secret ", "slt_秘密")) {
+            ConnectorClient.reset()
+            val error = caught { base().setCredential(credential).build() }
+            assertEquals("invalid_config", error?.code)
+            assertEquals(mapOf("field" to "credential"), error?.details)
+            assertFalse(error?.message.orEmpty().contains("secret"))
+            assertEquals(null, error?.cause)
+        }
+    }
+
+    @Test
+    fun `sends the credential, the SDK and connector in User-Agent, and the extra headers`() {
+        val service = FakeService(mailState())
+        val sdk =
+            base(service)
+                .setManifest(MANIFEST.copy(id = "com.example.邮件"))
+                .setHeaders(mapOf("X-Trace-Id" to "trace-1"))
+                .build()
+        runBlocking { sdk.init() }
+        val headers = service.seen[0].headers
+        assertEquals("Bearer sk_conn_fictional", headers["authorization"])
+        assertEquals("saveslot-connector-android/${ConnectorClient.SDK_VERSION} (com.example.邮件/1.2.0)", headers["user-agent"])
+        assertEquals("trace-1", headers["x-trace-id"])
+        assertEquals("application/json", headers["accept"])
+    }
+
+    // init
+
+    @Test
+    fun `creates the slot with every declared table when it does not exist`() {
+        val service = FakeService(null)
+        val sdk = base(service).build()
+        runBlocking { sdk.init() }
+        assertTrue(sdk.initialized)
+        val drafts = service.posts()
+        assertEquals(1, drafts.size)
+        val document = drafts[0].body!!.jsonObject["document"]!!.jsonObject
+        assertEquals(JsonPrimitive("mail"), document["slot"])
+        assertEquals(JsonNull, document["base_version"])
+        assertEquals(JsonPrimitive("Asia/Shanghai"), document["timezone"])
+        assertEquals(listOf("messages", "notes"), document["tables"]!!.jsonArray.map { it.jsonObject["name"]!!.jsonPrimitive.content })
+        assertEquals("com.example.mail", drafts[0].headers["x-task-id"])
+    }
+
+    @Test
+    fun `writes the schema document as connector-ts does`() {
+        val service = FakeService(null)
+        val sdk = base(service).build()
+        runBlocking { sdk.init() }
+        val document = service.posts()[0].body!!.jsonObject["document"]
+        val expected =
+            json(
+                """
+                {"slot":"mail","base_version":null,"timezone":"Asia/Shanghai","tables":[
+                  {"name":"messages","kind":"base","description":"One message received",
+                   "time":{"type":"event","field":"received_at"},
+                   "fields":[
+                     {"name":"message_id","type":"text","description":"The Message-ID","required":true},
+                     {"name":"received_at","type":"zoned_datetime","description":"When received","required":true},
+                     {"name":"subject","type":"text","description":"The subject"}]},
+                  {"name":"notes","kind":"base","description":"A note about the mailbox","time":{"type":"none"},
+                   "fields":[{"name":"text","type":"text","description":"The note"}]}]}
+                """,
+            )
+        assertEquals(expected, document)
+    }
+
+    @Test
+    fun `creates nothing when the slot has every table, even when init is called at once twice`() {
+        val service = FakeService(mailState())
+        val sdk = base(service).build()
+        runBlocking {
+            listOf(async { sdk.init() }, async { sdk.init() }).awaitAll()
+            sdk.init()
+        }
+        assertEquals(0, service.posts().size)
+        assertEquals(1, service.seen.count { it.path == "/v1/slots/mail/tables?tables=messages%2Cnotes" })
+    }
+
+    @Test
+    fun `reports a missing table or field and changes nothing`() {
+        val service = FakeService(mailState().copy(tables = listOf(FakeTable("messages", listOf("message_id", "received_at")))))
+        val sdk = base(service).build()
+        val error = caught { sdk.init() }
+        assertEquals("schema_mismatch", error?.code)
+        assertEquals(
+            mapOf(
+                "tables" to
+                    listOf(
+                        mapOf("table" to "messages", "missingFields" to listOf("subject")),
+                        mapOf("table" to "notes", "missing" to true),
+                    ),
+            ),
+            error?.details,
+        )
+        assertFalse(error?.message.orEmpty().contains("updateTable"))
+        assertFalse(sdk.initialized)
+        assertEquals(0, service.posts().size)
+    }
+
+    @Test
+    fun `stops when creating waits for the user's confirmation`() {
+        val sdk = base(FakeService(null, draftOutcome = "pending")).build()
+        val error = caught { sdk.init() }
+        assertEquals("schema_pending", error?.code)
+        assertEquals(mapOf("draft" to "dr_1", "outcome" to "pending"), error?.details)
+        assertFalse(sdk.initialized)
+    }
+
+    @Test
+    fun `stays uninitialized when the credential is refused, and can try again`() {
+        val sdk = base(FakeService(mailState(), statuses = listOf(401))).build()
+        val error = caught { sdk.init() }
+        assertEquals("unauthenticated", error?.code)
+        assertEquals(401, error?.status)
+        assertFalse(sdk.initialized)
+        runBlocking { sdk.init() }
+        assertTrue(sdk.initialized)
+    }
+
+    @Test
+    fun `refuses an unusable schema, sending no draft`() {
+        val cases =
+            listOf<(SchemaBuilder) -> SchemaBuilder>(
+                { it.addTable(MESSAGES) },
+                { it.addSlot("mail", "UTC") },
+                { it.addSlot("mail", "UTC").addSlot("other", "UTC") },
+                { it.addSlot("mail", "UTC").addTable(MESSAGES).addTable(MESSAGES.copy(name = "Messages")) },
+            )
+        for (define in cases) {
+            ConnectorClient.reset()
+            val service = FakeService(null)
+            assertEquals("invalid_schema", caught { base(service, SchemaOf(define)).build().init() }?.code)
+            assertEquals(0, service.posts().size)
+        }
+    }
+
+    // write
+
+    @Test
+    fun `refuses before init`() {
+        val sdk = base(FakeService(mailState())).build()
+        assertEquals("not_initialized", caught { sdk.write(listOf(Note("hi"))) }?.code)
+    }
+
+    @Test
+    fun `writes records by table, as inserts, with the slot's version and the manifest id as task`() {
+        val service = FakeService(mailState())
+        val sdk = base(service).build()
+        val result =
+            runBlocking {
+                sdk.init()
+                sdk.write(listOf(MailMessage("m1", "Hello"), Note("checked"), MailMessage("m1", "Hello again")))
+            }
+        val (messages, notes) = service.posts()
+        val ops =
+            listOf("Hello", "Hello again").joinToString(",") {
+                """{"intent":"insert","table":"mail.messages","set":{"message_id":"m1","received_at":"2026-11-18T09:00:00+08:00[Asia/Shanghai]","subject":"$it"}}"""
+            }
+        assertEquals(json("""{"sv":3,"ops":[$ops]}"""), messages.body)
+        assertEquals(json("""{"sv":3,"ops":[{"intent":"insert","table":"mail.notes","set":{"text":"checked"}}]}"""), notes.body)
+        assertEquals("com.example.mail", messages.headers["x-task-id"])
+        assertEquals(WriteResult(records = 3, created = 3), result)
+    }
+
+    @Test
+    fun `splits large writes, each under its own key derived from the given one`() {
+        val service = FakeService(mailState())
+        val sdk = base(service).build()
+        runBlocking {
+            sdk.init()
+            sdk.write((0 until 250).map { Note("note $it") }, key = "sync-7", task = "整理账单")
+        }
+        assertEquals(listOf("sync-7.notes.0", "sync-7.notes.1", "sync-7.notes.2"), service.posts().map { it.headers["idempotency-key"] })
+        assertEquals(listOf(100, 100, 50), service.posts().map { (it.body!!.jsonObject["ops"] as JsonArray).size })
+        assertEquals("整理账单", service.posts()[0].headers["x-task-id"])
+    }
+
+    @Test
+    fun `counts a write sent again under the same key as replayed, not created`() {
+        val sdk = base(FakeService(mailState())).build()
+        val notes = (0 until 150).map { Note("note $it") }
+        runBlocking {
+            sdk.init()
+            assertEquals(WriteResult(records = 150, created = 150), sdk.write(notes, key = "k"))
+            assertEquals(WriteResult(records = 150, replayed = 150), sdk.write(notes, key = "k"))
+        }
+    }
+
+    @Test
+    fun `refuses a table not declared, a bad task, and a key too long for a later part, sending nothing`() {
+        val service = FakeService(mailState())
+        val sdk = base(service).build()
+        runBlocking { sdk.init() }
+        val lap =
+            object : SlotRecord() {
+                override fun table() = "laps"
+
+                override fun fields() = emptyMap<String, Any?>()
+            }
+        assertEquals("unknown_table", caught { sdk.write(listOf(lap)) }?.code)
+        assertEquals("invalid_argument", caught { sdk.write(listOf(Note("x")), task = " padded ") }?.code)
+        // `<key>.notes.0` is 256 characters, `<key>.notes.10` is 257.
+        val notes = (0 until 1100).map { Note("note $it") }
+        assertEquals("invalid_argument", caught { sdk.write(notes, key = "k".repeat(248)) }?.code)
+        assertEquals(0, service.posts().size)
+    }
+
+    @Test
+    fun `refuses a record JSON cannot carry before sending anything, naming it`() {
+        val service = FakeService(mailState())
+        val sdk = base(service).build()
+        runBlocking { sdk.init() }
+        val cycle = mutableMapOf<String, Any?>()
+        cycle["self"] = cycle
+        for (bad in listOf(mapOf("count" to java.math.BigInteger.TEN), mapOf("cycle" to cycle), mapOf("when" to Any()))) {
+            val error = caught { sdk.write(listOf(Note("fine"), Note("bad", bad)), key = "k") }
+            assertEquals("invalid_argument", error?.code)
+            assertEquals(null, error?.status)
+            assertEquals(mapOf("table" to "notes", "record" to 1), error?.details)
+        }
+        assertEquals(0, service.posts().size)
+    }
+
+    @Test
+    fun `tells other records under a key already used apart, with what had been applied`() {
+        val service = FakeService(mailState())
+        val sdk = base(service).build()
+        val first = (0 until 150).map { Note("note $it") }
+        runBlocking {
+            sdk.init()
+            sdk.write(first, key = "P")
+        }
+        val more = first + (0 until 10).map { Note("new $it") }
+        val error = caught { sdk.write(more, key = "P") }
+        assertEquals("key_reused", error?.code)
+        assertEquals(400, error?.status)
+        assertEquals(WriteResult(records = 160, created = 0, replayed = 100, pending = 0), error?.written)
+        assertTrue(error?.message.orEmpty().contains("write 2 of 2"))
+        assertEquals(4, service.posts().size)
+    }
+
+    @Test
+    fun `gives what had been applied with any error once sending has started`() {
+        val sdk = base(FakeService(mailState(), statuses = listOf(200, 200, 200, 200, 401))).build()
+        runBlocking { sdk.init() }
+        val error = caught { sdk.write((0 until 150).map { Note("note $it") }) }
+        assertEquals("unauthenticated", error?.code)
+        assertEquals(401, error?.status)
+        assertEquals(WriteResult(records = 150, created = 100, replayed = 0, pending = 0), error?.written)
+    }
+
+    @Test
+    fun `keeps a record's field order and sends numbers, booleans, null, lists and maps`() {
+        val service = FakeService(mailState())
+        val sdk = base(service).build()
+        runBlocking {
+            sdk.init()
+            sdk.write(listOf(Note("x", linkedMapOf("n" to 5, "d" to 1.5, "b" to true, "z" to null, "l" to listOf(1, "a"), "m" to mapOf("k" to "v")))))
+        }
+        val set = (service.posts()[0].body!!.jsonObject["ops"] as JsonArray)[0].jsonObject["set"] as JsonObject
+        assertEquals(json("""{"text":"x","n":5,"d":1.5,"b":true,"z":null,"l":[1,"a"],"m":{"k":"v"}}"""), set)
+        assertEquals(listOf("text", "n", "d", "b", "z", "l", "m"), set.keys.toList())
+    }
+
+    // writes by source key
+
+    @Test
+    fun `declares the key in the draft that creates the slot`() {
+        val service = FakeService(null)
+        runBlocking { base(service, MailProvider(listOf(RIDES))).build().init() }
+        val tables = service.posts()[0].body!!.jsonObject["document"]!!.jsonObject["tables"]!!.jsonArray
+        assertEquals(json("""["origin","ride_id"]"""), tables[0].jsonObject["external_key"])
+    }
+
+    @Test
+    fun `writes each record by its key, as update, the key fields out of set`() {
+        val service = FakeService(ridesState())
+        val sdk = base(service, MailProvider(listOf(RIDES, NOTES))).build()
+        runBlocking {
+            sdk.init()
+            sdk.write(listOf(Ride("r-1", 12), Note("synced")))
+        }
+        val (rides, notes) = service.posts()
+        assertEquals(
+            json(
+                """{"sv":2,"ops":[{"intent":"update","table":"mail.rides",
+                   "external_key":{"origin":"app","ride_id":"r-1"},"set":{"fare":12}}]}""",
+            ),
+            rides.body,
+        )
+        // A table without a key is written as before.
+        val op = notes.body!!.jsonObject["ops"]!!.jsonArray[0].jsonObject
+        assertEquals(JsonPrimitive("insert"), op["intent"])
+        assertEquals(JsonPrimitive("mail.notes"), op["table"])
+    }
+
+    @Test
+    fun `counts each record by how it ended - created, unchanged, updated, awaiting, skipped`() {
+        fun id(ride: String) = json("""{"origin":"app","ride_id":"$ride"}""")
+        val service = FakeService(ridesState(), byKey = mapOf(id("r-4") to "pending", id("r-5") to "skipped"))
+        val sdk = base(service, MailProvider(listOf(RIDES, NOTES))).build()
+        runBlocking {
+            sdk.init()
+            val first = sdk.write(listOf(Ride("r-1", 10), Ride("r-2", 20), Ride("r-3", 30)))
+            assertEquals(WriteResult(records = 3, created = 3), first)
+            val again =
+                sdk.write(
+                    listOf(Ride("r-1", 10), Ride("r-2", 21), Ride("r-3", 30), Ride("r-4", 40), Ride("r-5", 50), Note("not keyed")),
+                )
+            assertEquals(
+                WriteResult(records = 6, created = 1, updated = 1, unchanged = 2, awaiting = 1, skipped = 1, pending = 1),
+                again,
+            )
+        }
+    }
+
+    @Test
+    fun `refuses a record without a key field, or with it null, sending nothing`() {
+        val service = FakeService(ridesState())
+        val sdk = base(service, MailProvider(listOf(RIDES, NOTES))).build()
+        runBlocking { sdk.init() }
+        val noId =
+            object : SlotRecord() {
+                override fun table() = "rides"
+
+                override fun fields() = mapOf("origin" to "app", "fare" to 1)
+            }
+        val missing = caught { sdk.write(listOf(Ride("r-1", 1), noId)) }
+        assertEquals("invalid_argument", missing?.code)
+        assertEquals(mapOf("table" to "rides", "record" to 1, "field" to "ride_id"), missing?.details)
+        val nulled = caught { sdk.write(listOf(Ride("r-1", 1, mapOf("origin" to null)))) }
+        assertEquals("invalid_argument", nulled?.code)
+        assertEquals(mapOf("table" to "rides", "record" to 0, "field" to "origin"), nulled?.details)
+        assertEquals(0, service.posts().size)
+    }
+
+    @Test
+    fun `refuses two records with the same key in one call, even in different parts, sending nothing`() {
+        val service = FakeService(ridesState())
+        val sdk = base(service, MailProvider(listOf(RIDES, NOTES))).build()
+        runBlocking { sdk.init() }
+        val rides = (0 until 150).map { Ride("r-$it", it) }.toMutableList()
+        // The same key in another normalization form: the service compares text after NFC.
+        rides.add(Ride("caf\u00e9", 1))
+        rides.add(Ride("cafe\u0301", 2))
+        val error = caught { sdk.write(rides) }
+        assertEquals("invalid_argument", error?.code)
+        assertEquals(mapOf("table" to "rides", "records" to listOf(150, 151)), error?.details)
+        val twice = caught { sdk.write(listOf(Ride("r-1", 1), Ride("r-1", 2))) }
+        assertEquals(listOf(0, 1), twice?.details?.get("records"))
+        assertEquals(0, service.posts().size)
+    }
+
+    @Test
+    fun `refuses at init a slot whose table has another key, or a key when none is declared`() {
+        val other = ridesState().let { s -> s.copy(tables = listOf(s.tables[0].copy(externalKey = listOf("ride_id")), s.tables[1])) }
+        val a = caught { base(FakeService(other), MailProvider(listOf(RIDES, NOTES))).build().init() }
+        assertEquals("schema_mismatch", a?.code)
+        assertEquals(
+            mapOf(
+                "tables" to
+                    listOf(
+                        mapOf(
+                            "table" to "rides",
+                            "externalKey" to mapOf("declared" to listOf("origin", "ride_id"), "slot" to listOf("ride_id")),
+                        ),
+                    ),
+            ),
+            a?.details,
+        )
+        ConnectorClient.reset()
+        val b = caught { base(FakeService(ridesState()), MailProvider(listOf(RIDES.copy(externalKey = null), NOTES))).build().init() }
+        assertEquals(
+            mapOf(
+                "tables" to
+                    listOf(
+                        mapOf("table" to "rides", "externalKey" to mapOf("declared" to null, "slot" to listOf("origin", "ride_id"))),
+                    ),
+            ),
+            b?.details,
+        )
+        // The same fields in another order are the same key.
+        ConnectorClient.reset()
+        val c = base(FakeService(ridesState()), MailProvider(listOf(RIDES.copy(externalKey = listOf("ride_id", "origin")), NOTES))).build()
+        runBlocking { c.init() }
+        assertTrue(c.initialized)
+    }
+
+    // answers from a later service
+
+    @Test
+    fun `a field it does not know, a new status, no pending list - write goes on`() {
+        val service =
+            FakeService(
+                mailState(),
+                changes =
+                    mapOf(
+                        "/v1/writes" to { b ->
+                            JsonObject(b - "pending" + ("status" to JsonPrimitive("partially_saved")) + ("receipt_version" to JsonPrimitive(2)))
+                        },
+                    ),
+            )
+        val sdk = base(service).build()
+        runBlocking {
+            sdk.init()
+            assertEquals(WriteResult(records = 1, created = 1), sdk.write(listOf(Note("a"))))
+        }
+    }
+
+    @Test
+    fun `by source key - counted from the ops without a summary, counts not numbers and outcomes it does not know count as none`() {
+        val keyedNotes =
+            TableDefinition(
+                name = "notes",
+                description = "Notes keyed by their ID",
+                time = TableTime.None,
+                fields = listOf(FieldDefinition("text", FieldType.TEXT, "The note")),
+                externalKey = listOf("text"),
+            )
+        val state = SlotState(sv = 1, tables = listOf(FakeTable("notes", listOf("text"), listOf("text"))))
+        val noSummary =
+            FakeService(
+                state,
+                changes =
+                    mapOf(
+                        "/v1/writes" to { b ->
+                            JsonObject(
+                                b - "external_key_summary" +
+                                    ("ops" to json("""[{"outcome":"created"},{"outcome":"merged_elsewhere"},{"outcome":"unchanged"}]""")),
+                            )
+                        },
+                    ),
+            )
+        val a = base(noSummary, MailProvider(listOf(keyedNotes))).build()
+        runBlocking {
+            a.init()
+            assertEquals(WriteResult(records = 3, created = 1, unchanged = 1), a.write(listOf(Note("x"), Note("y"), Note("z"))))
+        }
+        ConnectorClient.reset()
+        val oddSummary =
+            FakeService(
+                state,
+                changes =
+                    mapOf(
+                        "/v1/writes" to { b ->
+                            JsonObject(b + ("external_key_summary" to json("""{"created":"1","updated":2,"moved":1}""")))
+                        },
+                    ),
+            )
+        val b = base(oddSummary, MailProvider(listOf(keyedNotes))).build()
+        runBlocking {
+            b.init()
+            assertEquals(WriteResult(records = 2, updated = 2), b.write(listOf(Note("x"), Note("y"))))
+        }
+    }
+
+    @Test
+    fun `a catalog without slot_id, timezone or kind, and with fields it does not know - init goes on`() {
+        fun strip(t: JsonElement) = JsonObject(t.jsonObject - "kind" + ("row_count" to JsonPrimitive(3)))
+        val service =
+            FakeService(
+                mailState(),
+                changes =
+                    mapOf(
+                        "/v1/slots/mail" to { b ->
+                            val slots =
+                                b["slots"]!!.jsonArray.map { s ->
+                                    val o = s.jsonObject
+                                    JsonObject(
+                                        o - "slot_id" - "timezone" +
+                                            ("tables" to JsonArray(o["tables"]!!.jsonArray.map { strip(it) })) +
+                                            ("owner" to JsonPrimitive("u_x")),
+                                    )
+                                }
+                            JsonObject(b + ("slots" to JsonArray(slots)))
+                        },
+                        "/v1/slots/mail/tables" to { b ->
+                            JsonObject(b + ("tables" to JsonArray(b["tables"]!!.jsonArray.map { strip(it) })))
+                        },
+                    ),
+            )
+        val sdk = base(service).build()
+        runBlocking { sdk.init() }
+        assertTrue(sdk.initialized)
+    }
+
+    @Test
+    fun `a draft outcome it does not know is not taken for applied - schema_pending, naming it`() {
+        val service =
+            FakeService(
+                null,
+                draftOutcome = "pending",
+                changes = mapOf("/v1/drafts" to { b -> JsonObject(b + ("outcome" to JsonPrimitive("queued"))) }),
+            )
+        val error = caught { base(service).build().init() }
+        assertEquals("schema_pending", error?.code)
+        assertEquals(mapOf("draft" to "dr_1", "outcome" to "queued"), error?.details)
+    }
+}
+
+// Rides from an app: a timeless table keyed by (origin, ride_id).
+private val RIDES =
+    TableDefinition(
+        name = "rides",
+        description = "One ride taken",
+        time = TableTime.None,
+        fields =
+            listOf(
+                FieldDefinition("origin", FieldType.TEXT, "The app", required = true),
+                FieldDefinition("ride_id", FieldType.TEXT, "The ride's ID there", required = true),
+                FieldDefinition("fare", FieldType.INTEGER, "What it cost"),
+            ),
+        externalKey = listOf("origin", "ride_id"),
+    )
+
+private class Ride(
+    id: String,
+    fare: Int,
+    extra: Map<String, Any?> = emptyMap(),
+) : SlotRecord() {
+    private val fields = linkedMapOf<String, Any?>("origin" to "app", "ride_id" to id, "fare" to fare).apply { putAll(extra) }
+
+    override fun table() = "rides"
+
+    override fun fields() = fields
+}
+
+private fun ridesState() =
+    SlotState(
+        sv = 2,
+        tables =
+            listOf(
+                FakeTable("rides", listOf("origin", "ride_id", "fare"), listOf("origin", "ride_id")),
+                FakeTable("notes", listOf("text")),
+            ),
+    )

@@ -1,0 +1,21 @@
+{
+  "name": "@fluxvita/source",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Creates a saveslot connector project from a platform package's template.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "slsource": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts"
+  ],
+  "engines": {
+    "node": ">=24.22.1 <25 || >=26.12.1"
+  },
+  "dependencies": {
+    "@clack/core": "1.5.1"
+  }
+}

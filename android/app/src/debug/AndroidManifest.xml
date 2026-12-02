@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Debug builds only: lets the demo reach a development service over plain http, on the local
+  network or on the emulator's host (10.0.2.2). Since Android 17, an app needs the
+  ACCESS_LOCAL_NETWORK permission to reach a local address; the demo asks for it on Sync.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+
+    <application android:usesCleartextTraffic="true" />
+</manifest>

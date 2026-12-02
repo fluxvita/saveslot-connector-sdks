@@ -1,0 +1,8 @@
+# Each entry is a package of its own on npm, released on its own (README.md, "Versions and
+# releases"). The root package is private and only holds the scripts.
+packages:
+  - cli
+  - android
+  - ios
+  - flutter
+  - react-native

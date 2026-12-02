@@ -1,0 +1,306 @@
+{
+  "platform": "flutter",
+  "displayName": "Flutter",
+  "targets": {
+    "name": "targets",
+    "flag": "--targets",
+    "message": "Platforms the app builds for",
+    "choices": [
+      {
+        "value": "android",
+        "label": "Android",
+        "paths": ["android/**"]
+      },
+      {
+        "value": "ios",
+        "label": "iOS",
+        "paths": ["ios/**"]
+      },
+      {
+        "value": "web",
+        "label": "Web",
+        "paths": ["web/**"]
+      },
+      {
+        "value": "macos",
+        "label": "macOS",
+        "paths": ["macos/**"]
+      },
+      {
+        "value": "windows",
+        "label": "Windows",
+        "paths": ["windows/**"]
+      },
+      {
+        "value": "linux",
+        "label": "Linux",
+        "paths": ["linux/**"]
+      }
+    ],
+    "default": ["android", "ios"]
+  },
+  "prompts": [
+    {
+      "name": "package",
+      "flag": "--package",
+      "message": "Application ID (Android applicationId and Apple bundle identifier)",
+      "default": "com.example.{{projectPackage}}",
+      "validate": "appId"
+    },
+    {
+      "name": "dartName",
+      "flag": "--dart-name",
+      "message": "Dart package name (the pubspec name)",
+      "label": "Dart package",
+      "default": "{{projectSnake}}",
+      "validate": "dartName",
+      "advanced": true
+    },
+    {
+      "name": "minSdk",
+      "flag": "--min-sdk",
+      "message": "Minimum Android version (minSdk), 26 or above",
+      "label": "minSdk",
+      "default": "26",
+      "validate": "^(2[6-9]|[3-9][0-9])$",
+      "advanced": true,
+      "targets": ["android"]
+    },
+    {
+      "name": "targetSdk",
+      "flag": "--target-sdk",
+      "message": "Target Android version (targetSdk)",
+      "label": "targetSdk",
+      "default": "37",
+      "validate": "^[1-9][0-9]$",
+      "advanced": true,
+      "targets": ["android"]
+    },
+    {
+      "name": "compileSdk",
+      "flag": "--compile-sdk",
+      "message": "Android version compiled against (compileSdk)",
+      "label": "compileSdk",
+      "default": "{{targetSdk}}",
+      "validate": "^[1-9][0-9]$",
+      "advanced": true,
+      "targets": ["android"]
+    }
+  ],
+  "template": {
+    "root": "example",
+    "include": ["**"],
+    "exclude": [
+      "build/**",
+      "**/build/**",
+      ".dart_tool/**",
+      "pubspec.lock",
+      ".flutter-plugins*",
+      "**/.gitignore",
+      "**/.gradle/**",
+      "**/.kotlin/**",
+      "**/.cxx/**",
+      "**/local.properties",
+      "android/app/src/main/java/**",
+      "**/ephemeral/**",
+      "**/Pods/**",
+      "**/xcuserdata/**",
+      "**/DerivedData/**",
+      "ios/Flutter/Generated.xcconfig",
+      "ios/Flutter/flutter_export_environment.sh",
+      "ios/Runner/GeneratedPluginRegistrant.*",
+      "**/*.iml",
+      ".idea/**"
+    ]
+  },
+  "replace": [
+    {
+      "files": ["pubspec.yaml"],
+      "from": "path: ../",
+      "to": "path: node_modules/{{packageName}}"
+    },
+    {
+      "files": ["pubspec.yaml", "test/**/*.dart"],
+      "from": "connectordemo",
+      "to": "{{dartName}}"
+    },
+    {
+      "files": ["lib/main.dart"],
+      "from": "id: 'com.example.connectordemo'",
+      "to": "id: '{{connectorId}}'"
+    },
+    {
+      "files": ["lib/main.dart"],
+      "from": "com.example.connectordemo",
+      "to": "{{package}}"
+    },
+    {
+      "files": ["lib/main.dart"],
+      "from": "publisher: 'Example'",
+      "to": "publisher: '{{publisher}}'"
+    },
+    {
+      "files": ["lib/main.dart", "README.md"],
+      "from": "Saveslot Demo",
+      "to": "{{displayName}}"
+    },
+    {
+      "files": ["android/app/build.gradle.kts", "android/app/src/main/kotlin/**/*.kt"],
+      "from": "com.example.connectordemo",
+      "to": "{{package}}",
+      "targets": ["android"]
+    },
+    {
+      "files": ["android/app/src/main/AndroidManifest.xml"],
+      "from": "Saveslot Demo",
+      "to": "{{displayName}}",
+      "targets": ["android"]
+    },
+    {
+      "files": ["android/app/build.gradle.kts"],
+      "from": "minSdk = 26",
+      "to": "minSdk = {{minSdk}}",
+      "targets": ["android"]
+    },
+    {
+      "files": ["android/app/build.gradle.kts"],
+      "from": "targetSdk = 37",
+      "to": "targetSdk = {{targetSdk}}",
+      "targets": ["android"]
+    },
+    {
+      "files": ["android/app/build.gradle.kts"],
+      "from": "compileSdk = 37",
+      "to": "compileSdk = {{compileSdk}}",
+      "targets": ["android"]
+    },
+    {
+      "files": ["ios/Runner.xcodeproj/project.pbxproj"],
+      "from": "com.example.connectordemo",
+      "to": "{{package}}",
+      "targets": ["ios"]
+    },
+    {
+      "files": ["ios/Runner/Info.plist"],
+      "from": "Saveslot Demo",
+      "to": "{{displayName}}",
+      "targets": ["ios"]
+    },
+    {
+      "files": ["ios/Runner/Info.plist"],
+      "from": "connectordemo",
+      "to": "{{dartName}}",
+      "targets": ["ios"]
+    },
+    {
+      "files": ["web/index.html", "web/manifest.json"],
+      "from": "Saveslot Demo",
+      "to": "{{displayName}}",
+      "targets": ["web"]
+    },
+    {
+      "files": ["macos/Runner/Configs/AppInfo.xcconfig", "macos/Runner.xcodeproj/project.pbxproj"],
+      "from": "com.example.connectordemo",
+      "to": "{{package}}",
+      "targets": ["macos"]
+    },
+    {
+      "files": [
+        "macos/Runner/Configs/AppInfo.xcconfig",
+        "macos/Runner.xcodeproj/project.pbxproj",
+        "macos/Runner.xcodeproj/xcshareddata/xcschemes/Runner.xcscheme"
+      ],
+      "from": "connectordemo",
+      "to": "{{dartName}}",
+      "targets": ["macos"]
+    },
+    {
+      "files": ["macos/Runner/Configs/AppInfo.xcconfig"],
+      "from": "com.example. All rights reserved.",
+      "to": "{{publisher}}. All rights reserved.",
+      "targets": ["macos"]
+    },
+    {
+      "files": ["linux/CMakeLists.txt"],
+      "from": "com.example.connectordemo",
+      "to": "{{package}}",
+      "targets": ["linux"]
+    },
+    {
+      "files": ["linux/CMakeLists.txt"],
+      "from": "connectordemo",
+      "to": "{{dartName}}",
+      "targets": ["linux"]
+    },
+    {
+      "files": ["linux/runner/my_application.cc"],
+      "from": "Saveslot Demo",
+      "to": "{{displayName}}",
+      "targets": ["linux"]
+    },
+    {
+      "files": ["windows/CMakeLists.txt", "windows/runner/Runner.rc"],
+      "from": "connectordemo",
+      "to": "{{dartName}}",
+      "targets": ["windows"]
+    },
+    {
+      "files": ["windows/runner/Runner.rc", "windows/runner/main.cpp"],
+      "from": "Saveslot Demo",
+      "to": "{{displayName}}",
+      "targets": ["windows"]
+    },
+    {
+      "files": ["windows/runner/Runner.rc"],
+      "from": "\"CompanyName\", \"com.example\"",
+      "to": "\"CompanyName\", \"{{publisher}}\"",
+      "targets": ["windows"]
+    },
+    {
+      "files": ["windows/runner/Runner.rc"],
+      "from": "com.example. All rights reserved.",
+      "to": "{{publisher}}. All rights reserved.",
+      "targets": ["windows"]
+    }
+  ],
+  "rename": [
+    {
+      "from": "android/app/src/main/kotlin/com/example/connectordemo",
+      "to": "android/app/src/main/kotlin/{{packagePath}}",
+      "targets": ["android"]
+    }
+  ],
+  "gitignore": [
+    ".dart_tool/",
+    "build/",
+    ".flutter-plugins-dependencies",
+    "*.iml",
+    ".idea/",
+    ".DS_Store",
+    "android/.gradle/",
+    "android/.kotlin/",
+    "android/local.properties",
+    "android/app/src/main/java/",
+    "android/**/.cxx/",
+    "android/key.properties",
+    "**/*.keystore",
+    "**/*.jks",
+    "ios/Pods/",
+    "ios/**/xcuserdata/",
+    "ios/Flutter/Generated.xcconfig",
+    "ios/Flutter/ephemeral/",
+    "ios/Flutter/flutter_export_environment.sh",
+    "ios/Runner/GeneratedPluginRegistrant.*",
+    "macos/Flutter/ephemeral/",
+    "macos/Pods/",
+    "macos/**/xcuserdata/",
+    "linux/flutter/ephemeral/",
+    "windows/flutter/ephemeral/"
+  ],
+  "next": [
+    "cd {{dir}}",
+    "flutter pub get",
+    "flutter run",
+    "Declare your slot in lib/demo_provider.dart"
+  ]
+}

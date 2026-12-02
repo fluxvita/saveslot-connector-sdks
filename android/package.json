@@ -1,0 +1,22 @@
+{
+  "name": "@fluxvita/saveslot-connector-android",
+  "version": "0.0.1",
+  "private": true,
+  "description": "The saveslot connector SDK for Android, and the project template a connector starts from.",
+  "license": "Apache-2.0",
+  "files": [
+    "README.md",
+    "saveslot-template.json",
+    "settings.gradle.kts",
+    "build.gradle.kts",
+    "gradle.properties",
+    "gradlew",
+    "gradlew.bat",
+    "gradle/",
+    "sdk/build.gradle.kts",
+    "sdk/consumer-rules.pro",
+    "sdk/src/main/",
+    "app/build.gradle.kts",
+    "app/src/"
+  ]
+}

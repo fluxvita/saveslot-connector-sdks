@@ -1,0 +1,126 @@
+# CI only calls scripts from the repository (package.json), so the checks stay the same on any CI
+# platform.
+#
+#   pull request:  title, dco, forbidden-terms, secrets, check. All of them are the required
+#                  checks of main.
+#   push to main:  forbidden-terms, secrets, check
+#
+# `check` is `pnpm check` on Linux: the type check, Biome and the tests of the repository's
+# scripts. The platform checks (`pnpm check:<package>`) are not run here yet; the author runs those
+# of every platform a change touches on their own machine and puts the result in the pull request.
+# Releases are published from a maintainer's machine, never from CI.
+#
+# Node is pinned to the version in `.nvmrc`; pnpm to the one in package.json `packageManager`.
+#
+# GitHub has no variable for a pull request's base commit or title, so the workflow hands them to
+# the scripts as SAVESLOT_CI_* (scripts/ci-env.ts). The title goes through the environment, never
+# into a shell line.
+
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: true
+
+env:
+  SAVESLOT_CI_BASE: ${{ github.event.pull_request.base.sha }}
+  SAVESLOT_CI_TITLE: ${{ github.event.pull_request.title }}
+
+jobs:
+  # The request title is a Conventional Commit: it becomes the squash commit's subject.
+  title:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - run: node scripts/check-mr-title.ts
+
+  # Every commit in a pull request is signed off by its author (DCO).
+  dco:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          # The pull request's own commits, not the merge commit GitHub makes for it.
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - run: node scripts/check-dco.ts
+
+  # A project-held list of terms appears nowhere in tracked files, paths, the request's commit
+  # messages or title (the list is the secret SAVESLOT_FORBIDDEN_TERMS_B64; output names terms by
+  # index only); code and the spec cite spec sections, not ruling numbers. The list is required
+  # once the repository has the secret; a fork's pull request runs without the repository's
+  # secrets, so there the check of ruling references still runs and the terms are checked on main
+  # after the merge.
+  forbidden-terms:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      SAVESLOT_FORBIDDEN_TERMS_B64: ${{ secrets.SAVESLOT_FORBIDDEN_TERMS_B64 }}
+      SAVESLOT_CI_TERMS_REQUIRED: ${{ secrets.SAVESLOT_FORBIDDEN_TERMS_B64 != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - run: node scripts/check-forbidden-terms.ts
+
+  # No secrets in the commits of a pull request, or anywhere in the history of main (.gitleaks.toml).
+  secrets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: gitleaks
+        run: |
+          curl --fail --retry 3 -sSL -o "$RUNNER_TEMP/gitleaks.tgz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
+          if [ -n "$SAVESLOT_CI_BASE" ]; then
+            "$RUNNER_TEMP/gitleaks" git --redact --verbose --log-opts="$SAVESLOT_CI_BASE..HEAD" .
+          else
+            # The history of the commit checked, not `git log --all`.
+            "$RUNNER_TEMP/gitleaks" git --redact --verbose --log-opts="HEAD" .
+          fi
+
+  # `pnpm check` on Linux.
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check

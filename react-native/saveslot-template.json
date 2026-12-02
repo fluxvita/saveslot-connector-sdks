@@ -1,0 +1,157 @@
+{
+  "platform": "react-native",
+  "displayName": "React Native",
+  "prompts": [
+    {
+      "name": "package",
+      "flag": "--package",
+      "message": "Application ID (Android package and iOS bundle identifier)",
+      "default": "com.example.{{projectPackage}}",
+      "validate": "appId"
+    },
+    {
+      "name": "appName",
+      "flag": "--app-name",
+      "message": "App name (the component registered in JavaScript, the iOS target and Xcode project, the Gradle project)",
+      "label": "App name",
+      "default": "{{projectName}}",
+      "validate": "swiftIdentifier"
+    }
+  ],
+  "template": {
+    "root": "example",
+    "include": [
+      "App.tsx",
+      "DemoProvider.ts",
+      "DemoRecord.ts",
+      "polyfills.ts",
+      "crypto.d.ts",
+      "index.js",
+      "app.json",
+      "package.json",
+      "package-lock.json",
+      "tsconfig.json",
+      "babel.config.js",
+      "metro.config.js",
+      "Gemfile",
+      ".bundle/config",
+      ".watchmanconfig",
+      ".gitignore",
+      "ios/**",
+      "android/**"
+    ],
+    "exclude": [
+      "ios/Pods/**",
+      "ios/build/**",
+      "**/xcuserdata/**",
+      "ios/.xcode.env.local",
+      "android/.gradle/**",
+      "android/.kotlin/**",
+      "android/build/**",
+      "android/app/build/**",
+      "android/local.properties"
+    ]
+  },
+  "replace": [
+    {
+      "files": ["package.json", "package-lock.json"],
+      "from": "\"name\": \"connector-demo\"",
+      "to": "\"name\": \"{{projectSlug}}\""
+    },
+    {
+      "files": ["App.tsx"],
+      "from": "id: \"com.example.connectordemo\"",
+      "to": "id: \"{{connectorId}}\""
+    },
+    {
+      "files": [
+        "App.tsx",
+        "android/app/build.gradle",
+        "android/app/src/main/java/**/*.kt",
+        "ios/SaveslotDemo.xcodeproj/project.pbxproj"
+      ],
+      "from": "com.example.connectordemo",
+      "to": "{{package}}"
+    },
+    {
+      "files": ["App.tsx"],
+      "from": "publisher: \"Example\"",
+      "to": "publisher: \"{{publisher}}\""
+    },
+    {
+      "files": [
+        "App.tsx",
+        "app.json",
+        "ios/SaveslotDemo/Info.plist",
+        "android/app/src/main/res/values/strings.xml"
+      ],
+      "from": "Saveslot Demo",
+      "to": "{{displayName}}"
+    },
+    {
+      "files": [
+        "app.json",
+        "package.json",
+        "ios/Podfile",
+        "ios/SaveslotDemo/SceneDelegate.swift",
+        "ios/SaveslotDemo/LaunchScreen.storyboard",
+        "ios/SaveslotDemo.xcodeproj/project.pbxproj",
+        "ios/SaveslotDemo.xcodeproj/xcshareddata/xcschemes/SaveslotDemo.xcscheme",
+        "ios/SaveslotDemo.xcworkspace/contents.xcworkspacedata",
+        "android/settings.gradle",
+        "android/app/src/main/java/**/MainActivity.kt"
+      ],
+      "from": "SaveslotDemo",
+      "to": "{{appName}}"
+    }
+  ],
+  "rename": [
+    {
+      "from": "android/app/src/main/java/com/example/connectordemo",
+      "to": "android/app/src/main/java/{{packagePath}}"
+    },
+    {
+      "from": "ios/SaveslotDemo",
+      "to": "ios/{{appName}}"
+    },
+    {
+      "from": "ios/SaveslotDemo.xcodeproj",
+      "to": "ios/{{appName}}.xcodeproj"
+    },
+    {
+      "from": "ios/{{appName}}.xcodeproj/xcshareddata/xcschemes/SaveslotDemo.xcscheme",
+      "to": "ios/{{appName}}.xcodeproj/xcshareddata/xcschemes/{{appName}}.xcscheme"
+    },
+    {
+      "from": "ios/SaveslotDemo.xcworkspace",
+      "to": "ios/{{appName}}.xcworkspace"
+    }
+  ],
+  "gitignore": [
+    ".DS_Store",
+    "build/",
+    "xcuserdata",
+    "DerivedData",
+    "*.xcuserstate",
+    "**/.xcode.env.local",
+    "**/Pods/",
+    "/vendor/bundle/",
+    ".idea",
+    ".gradle",
+    "local.properties",
+    "*.iml",
+    ".cxx/",
+    ".kotlin/",
+    "*.keystore",
+    "!debug.keystore",
+    "*.jsbundle",
+    ".metro-health-check*"
+  ],
+  "next": [
+    "cd {{dir}}",
+    "npm install",
+    "npm run pods   (iOS: CocoaPods)",
+    "npm run ios   (or npm run android)",
+    "Declare your slot in DemoProvider.ts"
+  ]
+}

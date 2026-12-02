@@ -1,0 +1,32 @@
+.DS_Store
+node_modules/
+.pnpm-store/
+dist/
+*.tsbuildinfo
+coverage/
+
+# Output of `pnpm pack:<package>`
+dist-packages/
+
+# Android
+.gradle/
+.kotlin/
+build/
+local.properties
+*.iml
+.idea/
+.cxx/
+.externalNativeBuild/
+
+# iOS
+DerivedData/
+xcuserdata/
+*.xcuserstate
+.build/
+.swiftpm/
+Pods/
+
+# Dart and Flutter
+.dart_tool/
+pubspec.lock
+.flutter-plugins-dependencies

@@ -1,0 +1,38 @@
+{
+  "name": "connector-demo",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "react-native start",
+    "pods": "cd ios && pod install",
+    "ios": "react-native run-ios",
+    "ios:device": "react-native run-ios --device",
+    "build:ios": "xcodebuild -workspace ios/SaveslotDemo.xcworkspace -scheme SaveslotDemo -configuration Debug -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build",
+    "android": "react-native run-android",
+    "build:android": "cd android && ./gradlew assembleDebug",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fluxvita/saveslot-connector-ts": "^0.0.1",
+    "react": "19.3.0",
+    "react-native": "0.88.1",
+    "react-native-get-random-values": "^2.1.0",
+    "react-native-safe-area-context": "^5.5.2"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.25.2",
+    "@babel/preset-env": "^7.25.3",
+    "@babel/runtime": "^7.25.0",
+    "@react-native-community/cli": "20.2.0",
+    "@react-native-community/cli-platform-android": "20.2.0",
+    "@react-native-community/cli-platform-ios": "20.2.0",
+    "@react-native/babel-preset": "0.88.1",
+    "@react-native/metro-config": "0.88.1",
+    "@react-native/typescript-config": "0.88.1",
+    "@types/react": "^19.2.0",
+    "typescript": "^6.0.3"
+  },
+  "engines": {
+    "node": ">= 22.11.0"
+  }
+}

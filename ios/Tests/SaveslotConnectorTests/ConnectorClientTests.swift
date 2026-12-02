@@ -1,0 +1,733 @@
+// `ConnectorClient` against a fake service, as connector-ts's connector-client.test.ts. The fake
+// refuses what today's service refuses (a draft with `base_version` or `aliases`: 501
+// `not_in_this_version`), lists tables with `kind` `base` and their source key, replays a write
+// sent again under its key (and refuses other content under it as `invalid_argument` /
+// `idempotency_key_reuse`). Writes by source key end as the real service's would for a row nobody
+// else touched (created the first time, unchanged when the same, updated when not), or as `byKey`
+// says for a key. `changes` rewrites its answers on a path, as a later service would give them.
+//
+// connector-ts's test of a record JSON cannot carry has no counterpart: a record's fields are
+// `JSONValue`s, so Swift refuses such a record when it is compiled.
+
+import Foundation
+import Testing
+@testable import SaveslotConnector
+
+private let manifest = ConnectorManifest(
+    id: "com.example.mail",
+    name: "Mail",
+    description: "Messages from a mailbox.",
+    logo: "https://example.com/mail.png",
+    version: "1.2.0",
+    publisher: "Example",
+    platforms: [.cloud])
+
+private let messages = TableDefinition(
+    name: "messages",
+    description: "One message received",
+    time: .event(field: "received_at"),
+    fields: [
+        FieldDefinition("message_id", .text, "The Message-ID", required: true),
+        FieldDefinition("received_at", .zonedDatetime, "When received", required: true),
+        FieldDefinition("subject", .text, "The subject"),
+    ])
+
+private let notes = TableDefinition(
+    name: "notes",
+    description: "A note about the mailbox",
+    time: .none,
+    fields: [FieldDefinition("text", .text, "The note")])
+
+private struct MailProvider: ConnectorProvider {
+    var tables = [messages, notes]
+
+    func defineSchema(_ schema: SchemaBuilder) throws -> SchemaBuilder {
+        try schema.addSlot("mail", timezone: "Asia/Shanghai")
+        for t in tables { try schema.addTable(t) }
+        return schema
+    }
+}
+
+private struct SchemaOf: ConnectorProvider {
+    let define: @Sendable (SchemaBuilder) throws -> SchemaBuilder
+    func defineSchema(_ schema: SchemaBuilder) throws -> SchemaBuilder { try define(schema) }
+}
+
+private struct MailMessage: SlotRecord {
+    let id: String
+    let subject: String
+    func table() -> String { "messages" }
+    func fields() -> [String: JSONValue] {
+        [
+            "message_id": .string(id),
+            "received_at": "2026-11-18T09:00:00+08:00[Asia/Shanghai]",
+            "subject": .string(subject),
+        ]
+    }
+}
+
+private struct Note: SlotRecord {
+    let text: String
+    var extra: [String: JSONValue] = [:]
+    func table() -> String { "notes" }
+    func fields() -> [String: JSONValue] { extra.merging(["text": .string(text)]) { _, new in new } }
+}
+
+private struct FakeTable {
+    let table: String
+    let fields: [String]
+    var externalKey: [String]? = nil
+}
+
+private struct SlotState {
+    var sv: Int
+    var tables: [FakeTable]
+}
+
+private func mailState() -> SlotState {
+    SlotState(sv: 3, tables: [
+        FakeTable(table: "messages", fields: ["message_id", "received_at", "subject"]),
+        FakeTable(table: "notes", fields: ["text"]),
+    ])
+}
+
+/// A service holding at most the slot `mail`, as `state` says; a draft can only create it.
+private final class FakeService: @unchecked Sendable {
+    typealias Change = @Sendable (JSONValue) -> JSONValue
+    private let lock = NSLock()
+    private var slot: SlotState?
+    private let draftOutcome: String
+    private var statuses: [Int]
+    /// How a write by this source key (its `external_key`) ends, other than by comparison.
+    private let byKey: [JSONValue: String]
+    /// Answers to a path as a later service gives them.
+    private let changes: [String: Change]
+    private var keys: [String: (raw: Data?, receipt: JSONValue)] = [:]
+    /// Per table and source key: the `set` last delivered.
+    private var delivered: [JSONValue: JSONValue] = [:]
+    private(set) var http: FakeHTTP!
+
+    init(
+        _ state: SlotState?, draftOutcome: String = "applied", statuses: [Int] = [],
+        byKey: [JSONValue: String] = [:], changes: [String: Change] = [:]
+    ) {
+        slot = state
+        self.draftOutcome = draftOutcome
+        self.statuses = statuses
+        self.byKey = byKey
+        self.changes = changes
+        http = FakeHTTP { req in self.lock.withLock { self.answer(req) } }
+    }
+
+    func posts() -> [Seen] { http.posts() }
+
+    private func later(_ param: String) -> Answer {
+        reply(501, #"{"error":{"code":"not_in_this_version","param":"\#(param)","message":"\#(param)"}}"#)
+    }
+
+    private func answer(_ req: Seen) -> Answer {
+        let answer = route(req)
+        let path = String(req.path.split(separator: "?", maxSplits: 1)[0])
+        guard let change = changes[path], case let .reply(200, body?, headers) = answer else { return answer }
+        let text = try! change(object(body)).jsonData()
+        return .reply(200, String(decoding: text, as: UTF8.self), headers)
+    }
+
+    private func route(_ req: Seen) -> Answer {
+        if !statuses.isEmpty, case let status = statuses.removeFirst(), status != 200 {
+            return reply(status, #"{"error":{"code":"unauthenticated","message":"not valid"}}"#)
+        }
+        let path = String(req.path.split(separator: "?", maxSplits: 1)[0])
+        if path == "/v1/slots/mail" {
+            guard let current = slot else { return reply(404, #"{"error":{"code":"not_found"}}"#) }
+            let tables = current.tables.map { #"{"table":"\#($0.table)","kind":"base","description":""}"# }
+            return reply(200, #"{"level":"list","total":1,"slots":[{"slot":"mail","slot_id":"sl_mail","sv":\#(current.sv),"timezone":"Asia/Shanghai","tables":[\#(tables.joined(separator: ","))]}]}"#)
+        }
+        if path == "/v1/slots/mail/tables", let current = slot {
+            let found = askedTables(req.path).map { n in current.tables.first { $0.table == n } }
+            if found.contains(where: { $0 == nil }) { return reply(404, #"{"error":{"code":"unknown_table"}}"#) }
+            let listed: [JSONValue] = found.map { t in
+                var o: [String: JSONValue] = [
+                    "table": .string(t!.table), "slot": "mail", "sv": .int(current.sv),
+                    "timezone": "Asia/Shanghai", "kind": "base", "description": "",
+                    "fields": .array(t!.fields.map { ["name": .string($0), "type": "text", "description": .string($0)] }),
+                ]
+                if let key = t!.externalKey { o["external_key"] = .array(key.map(JSONValue.string)) }
+                return .object(o)
+            }
+            return json(["level": "table", "tables": .array(listed)])
+        }
+        if path == "/v1/drafts" {
+            let document = req.body!["document"]!
+            if document["base_version"] != .null { return later("base_version") }
+            let listed = document["tables"]!.arrayValue!
+            for (i, t) in listed.enumerated() where t["aliases"] != nil {
+                return later("tables/\(i)/aliases")
+            }
+            if draftOutcome == "applied" {
+                slot = SlotState(sv: 1, tables: listed.map { t in
+                    FakeTable(
+                        table: t["name"]!.stringValue!,
+                        fields: t["fields"]!.arrayValue!.map { $0["name"]!.stringValue! },
+                        externalKey: t["external_key"]?.arrayValue?.map { $0.stringValue! })
+                })
+            }
+            let sv = draftOutcome == "applied" ? #","sv":1"# : ""
+            return reply(200, #"{"draft":"dr_1","slot":"mail","slot_id":"sl_mail","target_sv":1,"outcome":"\#(draftOutcome)"\#(sv)}"#)
+        }
+        if path == "/v1/writes" {
+            let key = req.headers["idempotency-key"] ?? ""
+            if let done = keys[key] {
+                if done.raw != req.raw {
+                    return reply(400, #"{"error":{"code":"invalid_argument","reason":"idempotency_key_reuse","message":"the idempotency key was used with another request"}}"#)
+                }
+                var replayed = done.receipt.objectValue!
+                replayed["replayed"] = true
+                return json(.object(replayed))
+            }
+            let keyed = req.body!["ops"]!.arrayValue!.filter { $0["external_key"] != nil }
+            var summary = ["created": 0, "updated": 0, "unchanged": 0, "pending": 0, "skipped": 0]
+            let outcomes: [JSONValue] = keyed.map { op in
+                let at: JSONValue = [op["table"]!, op["external_key"]!]
+                let outcome = byKey[op["external_key"]!]
+                    ?? (delivered[at] == nil ? "created" : delivered[at] == op["set"] ? "unchanged" : "updated")
+                if outcome != "skipped" && outcome != "pending" { delivered[at] = op["set"] }
+                summary[outcome]! += 1
+                return ["outcome": .string(outcome)]
+            }
+            var receipt: [String: JSONValue] = [
+                "status": summary["pending"]! > 0 ? "pending" : "saved",
+                "sv": slot.map { .int($0.sv) } ?? nil,
+                "ops": .array(keyed.isEmpty ? [] : outcomes),
+                "pending": .array((0..<summary["pending"]!).map { ["item": .string("it_\($0)")] }),
+            ]
+            if !keyed.isEmpty { receipt["external_key_summary"] = .object(summary.mapValues(JSONValue.int)) }
+            keys[key] = (req.raw, .object(receipt))
+            return json(.object(receipt))
+        }
+        return reply(404, #"{"error":{"code":"not_found","message":"no such thing"}}"#)
+    }
+
+    private func json(_ value: JSONValue) -> Answer {
+        reply(200, String(decoding: try! value.jsonData(), as: UTF8.self))
+    }
+}
+
+private func base(_ service: FakeService? = nil, provider: any ConnectorProvider = MailProvider())
+    -> ConnectorClientBuilder
+{
+    let b = ConnectorClient.builder()
+        .setManifest(manifest)
+        .setCredential("sk_conn_fictional")
+        .setBaseUrl("https://\(service?.http.host ?? "saveslot.example.com")")
+        .setProvider(provider)
+        .setSleep { _ in }
+    if let service { b.setSession(service.http.session) }
+    return b
+}
+
+private func changed(_ f: (inout ConnectorManifest) -> Void) -> ConnectorManifest {
+    var m = manifest
+    f(&m)
+    return m
+}
+
+private func notes(_ n: Int, _ prefix: String = "note") -> [any SlotRecord] {
+    (0..<n).map { Note(text: "\(prefix) \($0)") }
+}
+
+/// One at a time: the SDK is built once per process.
+@Suite(.serialized) struct ConnectorClientTests {
+    init() { ConnectorClient.reset() }
+
+    // builder
+
+    @Test func buildsAndKeepsTheManifest() async throws {
+        let sdk = try base().build()
+        #expect(sdk.manifest == manifest)
+        #expect(await sdk.initialized == false)
+    }
+
+    @Test func refusesToBuildWithoutAValidSettingNamingIt() async {
+        let cases: [(String, () -> ConnectorClientBuilder)] = [
+            ("manifest", { ConnectorClient.builder().setCredential("c").setBaseUrl("https://x") }),
+            ("credential", { base().setCredential("") }),
+            ("baseUrl", { base().setBaseUrl("") }),
+            ("provider", { ConnectorClient.builder().setManifest(manifest).setCredential("c").setBaseUrl("https://x") }),
+            ("manifest.name", { base().setManifest(changed { $0.name = " " }) }),
+            ("manifest.platforms", { base().setManifest(changed { $0.platforms = [] }) }),
+            ("manifest.platforms", { base().setManifest(changed { $0.platforms = [.ios, .ios] }) }),
+            ("manifest.packages.android", {
+                base().setManifest(changed {
+                    $0.platforms = [.ios, .android]
+                    $0.packages = [.ios: "https://apps.apple.com/app/id000"]
+                })
+            }),
+            ("manifest.packages.flutter", { base().setManifest(changed { $0.packages = [.flutter: "com.example.mail"] }) }),
+            ("headers.Authorization", { base().setHeaders(["Authorization": "Bearer other"]) }),
+            ("headers.idempotency-key", { base().setHeaders(["idempotency-key": "k"]) }),
+            ("retries", { base().setRetries(ConnectorClient.maxRetries + 1) }),
+            ("retries", { base().setRetries(-1) }),
+            ("timeout", { base().setTimeout(.zero) }),
+        ]
+        for (field, make) in cases {
+            ConnectorClient.reset()
+            let error = await caught { _ = try make().build() }
+            #expect(error?.code == "invalid_config", "\(field)")
+            #expect(error?.details == ["field": .string(field)], "\(field)")
+        }
+    }
+
+    @Test func keepsAPackageAddressForEachMobilePlatform() throws {
+        let packages: [ConnectorPlatform: String] = [
+            .ios: "https://apps.apple.com/app/id000", .android: "com.example.mail",
+        ]
+        let sdk = try base().setManifest(changed {
+            $0.platforms = [.ios, .android]
+            $0.packages = packages
+        }).build()
+        #expect(sdk.manifest.platforms == [.ios, .android])
+        #expect(sdk.manifest.packages == packages)
+    }
+
+    @Test func hasThePlatformsTheServiceKnowsInAFixedOrder() {
+        #expect(ConnectorPlatform.allCases.map(\.rawValue) == ["cloud", "ios", "android", "flutter", "react_native"])
+    }
+
+    @Test func buildsOneInstanceReachedFromAnywhereWithWith() async throws {
+        #expect(await caught { _ = try ConnectorClient.with() }?.code == "not_built")
+        let sdk = try base().build()
+        #expect(try ConnectorClient.with() === sdk)
+        #expect(await caught { _ = try base().build() }?.code == "already_built")
+        ConnectorClient.reset()
+        #expect(try base().build() !== sdk)
+    }
+
+    @Test func refusesACredentialATokenCannotBeWithoutQuotingIt() async {
+        for credential in ["slt_secret\nline2", "slt_secret ", "slt_秘密"] {
+            ConnectorClient.reset()
+            let error = await caught { _ = try base().setCredential(credential).build() }
+            #expect(error?.code == "invalid_config")
+            #expect(error?.details == ["field": "credential"])
+            #expect(error?.message.contains("secret") == false)
+            #expect(error?.cause == nil)
+        }
+    }
+
+    @Test func sendsTheCredentialTheSDKAndConnectorInUserAgentAndTheExtraHeaders() async throws {
+        let service = FakeService(mailState())
+        let sdk = try base(service)
+            .setManifest(changed { $0.id = "com.example.邮件" })
+            .setHeaders(["X-Trace-Id": "trace-1"])
+            .build()
+        try await sdk.initialize()
+        let headers = service.http.seen[0].headers
+        #expect(headers["authorization"] == "Bearer sk_conn_fictional")
+        #expect(headers["user-agent"] == "saveslot-connector-ios/\(ConnectorClient.sdkVersion) (com.example.邮件/1.2.0)")
+        #expect(headers["x-trace-id"] == "trace-1")
+        #expect(headers["accept"] == "application/json")
+    }
+
+    // initialize
+
+    @Test func createsTheSlotWithEveryDeclaredTableWhenItDoesNotExist() async throws {
+        let service = FakeService(nil)
+        let sdk = try base(service).build()
+        try await sdk.initialize()
+        #expect(await sdk.initialized)
+        let drafts = service.posts()
+        #expect(drafts.count == 1)
+        let document = drafts[0].body?["document"]
+        #expect(document?["slot"] == "mail")
+        #expect(document?["base_version"] == .null)
+        #expect(document?["timezone"] == "Asia/Shanghai")
+        #expect(document?["tables"]?.arrayValue?.map { $0["name"] } == ["messages", "notes"])
+        #expect(drafts[0].headers["x-task-id"] == "com.example.mail")
+    }
+
+    @Test func writesTheSchemaDocumentAsConnectorTSDoes() async throws {
+        let service = FakeService(nil)
+        let sdk = try base(service).build()
+        try await sdk.initialize()
+        let expected = object("""
+            {"slot":"mail","base_version":null,"timezone":"Asia/Shanghai","tables":[
+              {"name":"messages","kind":"base","description":"One message received",
+               "time":{"type":"event","field":"received_at"},
+               "fields":[
+                 {"name":"message_id","type":"text","description":"The Message-ID","required":true},
+                 {"name":"received_at","type":"zoned_datetime","description":"When received","required":true},
+                 {"name":"subject","type":"text","description":"The subject"}]},
+              {"name":"notes","kind":"base","description":"A note about the mailbox","time":{"type":"none"},
+               "fields":[{"name":"text","type":"text","description":"The note"}]}]}
+            """)
+        #expect(service.posts()[0].body?["document"] == expected)
+    }
+
+    @Test func createsNothingWhenTheSlotHasEveryTableEvenWhenInitializeIsCalledAtOnceTwice() async throws {
+        let service = FakeService(mailState())
+        let sdk = try base(service).build()
+        async let a: Void = sdk.initialize()
+        async let b: Void = sdk.initialize()
+        _ = try await (a, b)
+        try await sdk.initialize()
+        #expect(service.posts().isEmpty)
+        #expect(service.http.seen.filter { $0.path == "/v1/slots/mail/tables?tables=messages%2Cnotes" }.count == 1)
+    }
+
+    @Test func reportsAMissingTableOrFieldAndChangesNothing() async throws {
+        let service = FakeService(SlotState(sv: 3, tables: [FakeTable(table: "messages", fields: ["message_id", "received_at"])]))
+        let sdk = try base(service).build()
+        let error = await caught { try await sdk.initialize() }
+        #expect(error?.code == "schema_mismatch")
+        #expect(error?.details == [
+            "tables": [
+                ["table": "messages", "missingFields": ["subject"]],
+                ["table": "notes", "missing": true],
+            ],
+        ])
+        #expect(error?.message.contains("updateTable") == false)
+        #expect(await sdk.initialized == false)
+        #expect(service.posts().isEmpty)
+    }
+
+    @Test func stopsWhenCreatingWaitsForTheUsersConfirmation() async throws {
+        let sdk = try base(FakeService(nil, draftOutcome: "pending")).build()
+        let error = await caught { try await sdk.initialize() }
+        #expect(error?.code == "schema_pending")
+        #expect(error?.details == ["draft": "dr_1", "outcome": "pending"])
+        #expect(await sdk.initialized == false)
+    }
+
+    @Test func staysUninitializedWhenTheCredentialIsRefusedAndCanTryAgain() async throws {
+        let sdk = try base(FakeService(mailState(), statuses: [401])).build()
+        let error = await caught { try await sdk.initialize() }
+        #expect(error?.code == "unauthenticated")
+        #expect(error?.status == 401)
+        #expect(await sdk.initialized == false)
+        try await sdk.initialize()
+        #expect(await sdk.initialized)
+    }
+
+    @Test func refusesAnUnusableSchemaSendingNoDraft() async throws {
+        var renamed = messages
+        renamed.name = "Messages"
+        let cases: [@Sendable (SchemaBuilder) throws -> SchemaBuilder] = [
+            { try $0.addTable(messages) },
+            { try $0.addSlot("mail", timezone: "UTC") },
+            { try $0.addSlot("mail", timezone: "UTC").addSlot("other", timezone: "UTC") },
+            { [renamed] in try $0.addSlot("mail", timezone: "UTC").addTable(messages).addTable(renamed) },
+            { _ in SchemaBuilder() },
+        ]
+        for define in cases {
+            ConnectorClient.reset()
+            let service = FakeService(nil)
+            #expect(await caught { try await base(service, provider: SchemaOf(define: define)).build().initialize() }?.code
+                == "invalid_schema")
+            #expect(service.posts().isEmpty)
+        }
+    }
+
+    // write
+
+    @Test func refusesBeforeInitialize() async throws {
+        let sdk = try base(FakeService(mailState())).build()
+        #expect(await caught { _ = try await sdk.write([Note(text: "hi")]) }?.code == "not_initialized")
+    }
+
+    @Test func writesRecordsByTableAsInsertsWithTheSlotsVersionAndTheManifestIdAsTask() async throws {
+        let service = FakeService(mailState())
+        let sdk = try base(service).build()
+        try await sdk.initialize()
+        let result = try await sdk.write([
+            MailMessage(id: "m1", subject: "Hello"), Note(text: "checked"),
+            MailMessage(id: "m1", subject: "Hello again"),
+        ])
+        let posts = service.posts()
+        let ops = ["Hello", "Hello again"].map {
+            #"{"intent":"insert","table":"mail.messages","set":{"message_id":"m1","received_at":"2026-11-18T09:00:00+08:00[Asia/Shanghai]","subject":"\#($0)"}}"#
+        }
+        #expect(posts[0].body == object(#"{"sv":3,"ops":[\#(ops.joined(separator: ","))]}"#))
+        #expect(posts[1].body == object(#"{"sv":3,"ops":[{"intent":"insert","table":"mail.notes","set":{"text":"checked"}}]}"#))
+        #expect(posts[0].headers["x-task-id"] == "com.example.mail")
+        #expect(result == WriteResult(records: 3, created: 3, replayed: 0, pending: 0))
+    }
+
+    @Test func splitsLargeWritesEachUnderItsOwnKeyDerivedFromTheGivenOne() async throws {
+        let service = FakeService(mailState())
+        let sdk = try base(service).build()
+        try await sdk.initialize()
+        _ = try await sdk.write(notes(250), key: "sync-7", task: "整理账单")
+        let posts = service.posts()
+        #expect(posts.map { $0.headers["idempotency-key"] } == ["sync-7.notes.0", "sync-7.notes.1", "sync-7.notes.2"])
+        #expect(posts.map { $0.body?["ops"]?.arrayValue?.count } == [100, 100, 50])
+        #expect(posts[0].headers["x-task-id"] == "整理账单")
+    }
+
+    @Test func countsAWriteSentAgainUnderTheSameKeyAsReplayedNotCreated() async throws {
+        let sdk = try base(FakeService(mailState())).build()
+        try await sdk.initialize()
+        #expect(try await sdk.write(notes(150), key: "k") == WriteResult(records: 150, created: 150))
+        #expect(try await sdk.write(notes(150), key: "k") == WriteResult(records: 150, replayed: 150))
+    }
+
+    @Test func refusesATableNotDeclaredABadTaskAndAKeyTooLongForALaterPartSendingNothing() async throws {
+        struct Lap: SlotRecord {
+            func table() -> String { "laps" }
+            func fields() -> [String: JSONValue] { [:] }
+        }
+        let service = FakeService(mailState())
+        let sdk = try base(service).build()
+        try await sdk.initialize()
+        #expect(await caught { _ = try await sdk.write([Lap()]) }?.code == "unknown_table")
+        #expect(await caught { _ = try await sdk.write([Note(text: "x")], task: " padded ") }?.code == "invalid_argument")
+        // `<key>.notes.0` is 256 characters, `<key>.notes.10` is 257.
+        #expect(await caught { _ = try await sdk.write(notes(1100), key: String(repeating: "k", count: 248)) }?.code
+            == "invalid_argument")
+        #expect(service.posts().isEmpty)
+    }
+
+    @Test func tellsOtherRecordsUnderAKeyAlreadyUsedApartWithWhatHadBeenApplied() async throws {
+        let service = FakeService(mailState())
+        let sdk = try base(service).build()
+        try await sdk.initialize()
+        _ = try await sdk.write(notes(150), key: "P")
+        let error = await caught { _ = try await sdk.write(notes(150) + notes(10, "new"), key: "P") }
+        #expect(error?.code == "key_reused")
+        #expect(error?.status == 400)
+        #expect(error?.written == WriteResult(records: 160, created: 0, replayed: 100, pending: 0))
+        #expect(error?.message.contains("write 2 of 2") == true)
+        #expect(service.posts().count == 4)
+    }
+
+    @Test func givesWhatHadBeenAppliedWithAnyErrorOnceSendingHasStarted() async throws {
+        let sdk = try base(FakeService(mailState(), statuses: [200, 200, 200, 200, 401])).build()
+        try await sdk.initialize()
+        let error = await caught { _ = try await sdk.write(notes(150)) }
+        #expect(error?.code == "unauthenticated")
+        #expect(error?.status == 401)
+        #expect(error?.written == WriteResult(records: 150, created: 100, replayed: 0, pending: 0))
+    }
+
+    @Test func sendsNumbersBooleansNullArraysAndObjects() async throws {
+        let service = FakeService(mailState())
+        let sdk = try base(service).build()
+        try await sdk.initialize()
+        _ = try await sdk.write([Note(text: "x", extra: [
+            "n": 5, "d": 1.5, "b": true, "z": nil, "l": [1, "a"], "m": ["k": "v"], "inf": .double(.infinity),
+        ])])
+        let set = service.posts()[0].body?["ops"]?.arrayValue?[0]["set"]
+        #expect(set == object(#"{"text":"x","n":5,"d":1.5,"b":true,"z":null,"l":[1,"a"],"m":{"k":"v"},"inf":null}"#))
+    }
+
+    // writes by source key
+
+    @Test func declaresTheKeyInTheDraftThatCreatesTheSlot() async throws {
+        let service = FakeService(nil)
+        try await base(service, provider: MailProvider(tables: [rides])).build().initialize()
+        let tables = service.posts()[0].body?["document"]?["tables"]?.arrayValue
+        #expect(tables?[0]["external_key"] == ["origin", "ride_id"])
+    }
+
+    @Test func writesEachRecordByItsKeyAsUpdateTheKeyFieldsOutOfSet() async throws {
+        let service = FakeService(ridesState())
+        let sdk = try base(service, provider: MailProvider(tables: [rides, notes])).build()
+        try await sdk.initialize()
+        _ = try await sdk.write([Ride(id: "r-1", fare: 12), Note(text: "synced")])
+        let posts = service.posts()
+        #expect(posts[0].body == object(#"""
+            {"sv":2,"ops":[{"intent":"update","table":"mail.rides",
+              "external_key":{"origin":"app","ride_id":"r-1"},"set":{"fare":12}}]}
+            """#))
+        // A table without a key is written as before.
+        #expect(posts[1].body?["ops"]?.arrayValue?[0]["intent"] == "insert")
+        #expect(posts[1].body?["ops"]?.arrayValue?[0]["table"] == "mail.notes")
+    }
+
+    @Test func countsEachRecordByHowItEnded() async throws {
+        let id = { (ride: String) -> JSONValue in ["origin": "app", "ride_id": .string(ride)] }
+        let service = FakeService(ridesState(), byKey: [id("r-4"): "pending", id("r-5"): "skipped"])
+        let sdk = try base(service, provider: MailProvider(tables: [rides, notes])).build()
+        try await sdk.initialize()
+        let first = try await sdk.write([Ride(id: "r-1", fare: 10), Ride(id: "r-2", fare: 20), Ride(id: "r-3", fare: 30)])
+        #expect(first == WriteResult(records: 3, created: 3))
+        let again = try await sdk.write([
+            Ride(id: "r-1", fare: 10), Ride(id: "r-2", fare: 21), Ride(id: "r-3", fare: 30),
+            Ride(id: "r-4", fare: 40), Ride(id: "r-5", fare: 50), Note(text: "not keyed"),
+        ])
+        #expect(again == WriteResult(
+            records: 6, created: 1, updated: 1, unchanged: 2, awaiting: 1, skipped: 1, pending: 1))
+    }
+
+    @Test func refusesARecordWithoutAKeyFieldOrWithItNullSendingNothing() async throws {
+        struct NoId: SlotRecord {
+            func table() -> String { "rides" }
+            func fields() -> [String: JSONValue] { ["origin": "app", "fare": 1] }
+        }
+        let service = FakeService(ridesState())
+        let sdk = try base(service, provider: MailProvider(tables: [rides, notes])).build()
+        try await sdk.initialize()
+        let missing = await caught { _ = try await sdk.write([Ride(id: "r-1", fare: 1), NoId()]) }
+        #expect(missing?.code == "invalid_argument")
+        #expect(missing?.details == ["table": "rides", "record": 1, "field": "ride_id"])
+        let null = await caught { _ = try await sdk.write([Ride(id: "r-1", fare: 1, extra: ["origin": nil])]) }
+        #expect(null?.code == "invalid_argument")
+        #expect(null?.details == ["table": "rides", "record": 0, "field": "origin"])
+        #expect(service.posts().isEmpty)
+    }
+
+    @Test func refusesTwoRecordsWithTheSameKeyInOneCallEvenInDifferentPartsSendingNothing() async throws {
+        let service = FakeService(ridesState())
+        let sdk = try base(service, provider: MailProvider(tables: [rides, notes])).build()
+        try await sdk.initialize()
+        var many: [any SlotRecord] = (0..<150).map { Ride(id: "r-\($0)", fare: $0) }
+        // The same key in another normalization form: the service compares text after NFC.
+        many += [Ride(id: "caf\u{00e9}", fare: 1), Ride(id: "cafe\u{0301}", fare: 2)]
+        let error = await caught { _ = try await sdk.write(many) }
+        #expect(error?.code == "invalid_argument")
+        #expect(error?.details == ["table": "rides", "records": [150, 151]])
+        let twice = await caught { _ = try await sdk.write([Ride(id: "r-1", fare: 1), Ride(id: "r-1", fare: 2)]) }
+        #expect(twice?.details?["records"] == [0, 1])
+        #expect(service.posts().isEmpty)
+    }
+
+    @Test func refusesAtInitializeASlotWhoseTableHasAnotherKeyOrAKeyWhenNoneIsDeclared() async throws {
+        var other = ridesState()
+        other.tables[0].externalKey = ["ride_id"]
+        let a = try base(FakeService(other), provider: MailProvider(tables: [rides, notes])).build()
+        let error = await caught { try await a.initialize() }
+        #expect(error?.code == "schema_mismatch")
+        #expect(error?.details == ["tables": [
+            ["table": "rides", "externalKey": ["declared": ["origin", "ride_id"], "slot": ["ride_id"]]],
+        ]])
+
+        ConnectorClient.reset()
+        var unkeyed = rides
+        unkeyed.externalKey = nil
+        let b = try base(FakeService(ridesState()), provider: MailProvider(tables: [unkeyed, notes])).build()
+        #expect(await caught { try await b.initialize() }?.details == ["tables": [
+            ["table": "rides", "externalKey": ["declared": nil, "slot": ["origin", "ride_id"]]],
+        ]])
+
+        // The same fields in another order are the same key.
+        ConnectorClient.reset()
+        var reordered = rides
+        reordered.externalKey = ["ride_id", "origin"]
+        let c = try base(FakeService(ridesState()), provider: MailProvider(tables: [reordered, notes])).build()
+        try await c.initialize()
+        #expect(await c.initialized)
+    }
+
+    // answers from a later service
+
+    @Test func aFieldItDoesNotKnowANewStatusNoPendingListWriteGoesOn() async throws {
+        let service = FakeService(mailState(), changes: ["/v1/writes": { body in
+            var o = body.objectValue!
+            o["pending"] = nil
+            o["status"] = "partially_saved"
+            o["receipt_version"] = 2
+            return .object(o)
+        }])
+        let sdk = try base(service).build()
+        try await sdk.initialize()
+        #expect(try await sdk.write([Note(text: "a")]) == WriteResult(records: 1, created: 1))
+    }
+
+    @Test func bySourceKeyCountedFromTheOpsWithoutASummaryUnknownCountsAndOutcomesCountAsNone() async throws {
+        let keyedNotes = TableDefinition(
+            name: "notes", description: "Notes keyed by their ID", time: .none,
+            fields: [FieldDefinition("text", .text, "The note")], externalKey: ["text"])
+        let state = SlotState(sv: 1, tables: [FakeTable(table: "notes", fields: ["text"], externalKey: ["text"])])
+        let noSummary = FakeService(state, changes: ["/v1/writes": { body in
+            var o = body.objectValue!
+            o["external_key_summary"] = nil
+            o["ops"] = [["outcome": "created"], ["outcome": "merged_elsewhere"], ["outcome": "unchanged"]]
+            return .object(o)
+        }])
+        let a = try base(noSummary, provider: MailProvider(tables: [keyedNotes])).build()
+        try await a.initialize()
+        let r = try await a.write([Note(text: "x"), Note(text: "y"), Note(text: "z")])
+        #expect(r == WriteResult(records: 3, created: 1, unchanged: 1))
+
+        ConnectorClient.reset()
+        let oddSummary = FakeService(state, changes: ["/v1/writes": { body in
+            var o = body.objectValue!
+            o["external_key_summary"] = ["created": "1", "updated": 2, "moved": 1]
+            return .object(o)
+        }])
+        let b = try base(oddSummary, provider: MailProvider(tables: [keyedNotes])).build()
+        try await b.initialize()
+        #expect(try await b.write([Note(text: "x"), Note(text: "y")]) == WriteResult(records: 2, updated: 2))
+    }
+
+    @Test func aCatalogWithoutSlotIdTimezoneOrKindAndWithFieldsItDoesNotKnowInitializeGoesOn() async throws {
+        let strip = { @Sendable (t: JSONValue) -> JSONValue in
+            var o = t.objectValue!
+            o["kind"] = nil
+            o["row_count"] = 3
+            return .object(o)
+        }
+        let service = FakeService(mailState(), changes: [
+            "/v1/slots/mail": { body in
+                var o = body.objectValue!
+                o["slots"] = .array(body["slots"]!.arrayValue!.map { s in
+                    var slot = s.objectValue!
+                    slot["slot_id"] = nil
+                    slot["timezone"] = nil
+                    slot["tables"] = .array(s["tables"]!.arrayValue!.map(strip))
+                    slot["owner"] = "u_x"
+                    return .object(slot)
+                })
+                return .object(o)
+            },
+            "/v1/slots/mail/tables": { body in
+                var o = body.objectValue!
+                o["tables"] = .array(body["tables"]!.arrayValue!.map(strip))
+                return .object(o)
+            },
+        ])
+        let sdk = try base(service).build()
+        try await sdk.initialize()
+        #expect(await sdk.initialized)
+    }
+
+    @Test func aDraftOutcomeItDoesNotKnowIsNotTakenForAppliedSchemaPendingNamingIt() async throws {
+        let service = FakeService(nil, draftOutcome: "pending", changes: ["/v1/drafts": { body in
+            var o = body.objectValue!
+            o["outcome"] = "queued"
+            return .object(o)
+        }])
+        let error = await caught { try await base(service).build().initialize() }
+        #expect(error?.code == "schema_pending")
+        #expect(error?.details == ["draft": "dr_1", "outcome": "queued"])
+    }
+}
+
+// Rides from an app: a timeless table keyed by (origin, ride_id).
+private let rides = TableDefinition(
+    name: "rides",
+    description: "One ride taken",
+    time: .none,
+    fields: [
+        FieldDefinition("origin", .text, "The app", required: true),
+        FieldDefinition("ride_id", .text, "The ride's ID there", required: true),
+        FieldDefinition("fare", .integer, "What it cost"),
+    ],
+    externalKey: ["origin", "ride_id"])
+
+private struct Ride: SlotRecord {
+    let id: String
+    let fare: Int
+    var extra: [String: JSONValue] = [:]
+    func table() -> String { "rides" }
+    func fields() -> [String: JSONValue] {
+        (["origin": "app", "ride_id": .string(id), "fare": .int(fare)] as [String: JSONValue])
+            .merging(extra) { _, new in new }
+    }
+}
+
+private func ridesState() -> SlotState {
+    SlotState(sv: 2, tables: [
+        FakeTable(table: "rides", fields: ["origin", "ride_id", "fare"], externalKey: ["origin", "ride_id"]),
+        FakeTable(table: "notes", fields: ["text"]),
+    ])
+}

@@ -1,0 +1,26 @@
+// Every build setting of the app, with the template's defaults. Change a value here and the build
+// uses it; settings left out take Xcode's defaults.
+
+PRODUCT_BUNDLE_IDENTIFIER = com.example.demo
+INFOPLIST_KEY_CFBundleDisplayName = Saveslot Demo
+MARKETING_VERSION = 1.0
+CURRENT_PROJECT_VERSION = 1
+
+// Not below the SDK's minimum (iOS 16, in Package.swift).
+IPHONEOS_DEPLOYMENT_TARGET = 16.0
+SWIFT_VERSION = 6.0
+TARGETED_DEVICE_FAMILY = 1,2
+
+// Your team, to run on a device: the Team ID from your Apple Developer account.
+DEVELOPMENT_TEAM =
+CODE_SIGN_STYLE = Automatic
+
+GENERATE_INFOPLIST_FILE = YES
+INFOPLIST_KEY_UILaunchScreen_Generation = YES
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
+INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+// Plain http to a development service on the local network: debug builds only.
+INFOPLIST_FILE[config=Debug] = Config/Debug-Info.plist
+ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
+ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor

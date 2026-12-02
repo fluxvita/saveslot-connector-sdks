@@ -1,0 +1,31 @@
+# Secret scanning (the `secrets` CI job runs gitleaks with this file): its default rules, and the
+# saveslot tokens (docs/zh-CN/spec/04-contract.md §12 in the saveslot repository): a prefix and
+# 43 base64url characters.
+# No word boundary on either side: a token glued to other characters (after an escaped `\n`, a
+# `%20`, `SAVESLOT_`, or before `_backup`) is still a token. RE2 syntax, no lookaround.
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "saveslot-connection-token"
+description = "saveslot connection instance token"
+regex = '''slt_[A-Za-z0-9_-]{43}'''
+keywords = ["slt_"]
+
+[[rules]]
+id = "saveslot-session-token"
+description = "saveslot user session token"
+regex = '''sls_[A-Za-z0-9_-]{43}'''
+keywords = ["sls_"]
+
+# CocoaPods lock files: under SPEC CHECKSUMS, each pod's name and the SHA-1 of its public podspec
+# (`  React-Core: <40 hex>`), which the default generic-api-key rule takes for a key. Only such
+# lines of a Podfile.lock are let through, and only for that rule.
+[[allowlists]]
+description = "CocoaPods spec checksums in Podfile.lock"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|/)Podfile\.lock$''']
+regexTarget = "line"
+regexes = ['''^\s+[A-Za-z0-9_.+/-]+: [0-9a-f]{40}$''']

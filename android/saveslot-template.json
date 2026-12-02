@@ -1,0 +1,168 @@
+{
+  "platform": "android",
+  "displayName": "Android",
+  "prompts": [
+    {
+      "name": "package",
+      "flag": "--package",
+      "message": "Android package name (applicationId: the app's ID on Android and in app stores)",
+      "default": "com.example.{{projectPackage}}",
+      "validate": "javaPackage"
+    },
+    {
+      "name": "minSdk",
+      "flag": "--min-sdk",
+      "message": "Minimum Android version (minSdk), 26 or above",
+      "label": "minSdk",
+      "default": "26",
+      "validate": "^(2[6-9]|[3-9][0-9])$",
+      "advanced": true
+    },
+    {
+      "name": "targetSdk",
+      "flag": "--target-sdk",
+      "message": "Target Android version (targetSdk)",
+      "label": "targetSdk",
+      "default": "37",
+      "validate": "^[1-9][0-9]$",
+      "advanced": true
+    },
+    {
+      "name": "compileSdk",
+      "flag": "--compile-sdk",
+      "message": "Android version compiled against (compileSdk)",
+      "label": "compileSdk",
+      "default": "{{targetSdk}}",
+      "validate": "^[1-9][0-9]$",
+      "advanced": true
+    },
+    {
+      "name": "kotlin",
+      "flag": "--kotlin",
+      "message": "Kotlin version",
+      "label": "Kotlin",
+      "default": "2.2.10",
+      "validate": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "advanced": true
+    },
+    {
+      "name": "agp",
+      "flag": "--agp",
+      "message": "Android Gradle Plugin version",
+      "label": "AGP",
+      "default": "9.5.2",
+      "validate": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "advanced": true
+    },
+    {
+      "name": "composeBom",
+      "flag": "--compose-bom",
+      "message": "Compose BOM version",
+      "label": "Compose BOM",
+      "default": "2026.03.00",
+      "validate": "^[0-9]{4}\\.[0-9]{2}\\.[0-9]{2}$",
+      "advanced": true
+    }
+  ],
+  "template": {
+    "include": [
+      "app/build.gradle.kts",
+      "app/src/**",
+      "gradle/**",
+      "gradlew",
+      "gradlew.bat",
+      "build.gradle.kts",
+      "settings.gradle.kts",
+      "gradle.properties"
+    ],
+    "exclude": ["**/build/**", ".gradle/**", ".kotlin/**", "local.properties"]
+  },
+  "replace": [
+    {
+      "files": ["gradle/libs.versions.toml"],
+      "from": "applicationId = \"com.example.demo\"",
+      "to": "applicationId = \"{{package}}\""
+    },
+    {
+      "files": ["gradle/libs.versions.toml"],
+      "from": "minSdk = \"26\"",
+      "to": "minSdk = \"{{minSdk}}\""
+    },
+    {
+      "files": ["gradle/libs.versions.toml"],
+      "from": "targetSdk = \"37\"",
+      "to": "targetSdk = \"{{targetSdk}}\""
+    },
+    {
+      "files": ["gradle/libs.versions.toml"],
+      "from": "compileSdk = \"37\"",
+      "to": "compileSdk = \"{{compileSdk}}\""
+    },
+    {
+      "files": ["gradle/libs.versions.toml"],
+      "from": "kotlin = \"2.2.10\"",
+      "to": "kotlin = \"{{kotlin}}\""
+    },
+    {
+      "files": ["gradle/libs.versions.toml"],
+      "from": "agp = \"9.5.2\"",
+      "to": "agp = \"{{agp}}\""
+    },
+    {
+      "files": ["gradle/libs.versions.toml"],
+      "from": "composeBom = \"2026.03.00\"",
+      "to": "composeBom = \"{{composeBom}}\""
+    },
+    {
+      "files": ["app/src/main/kotlin/com/example/demo/MainActivity.kt"],
+      "from": "id = \"com.example.demo\"",
+      "to": "id = \"{{connectorId}}\""
+    },
+    {
+      "files": ["app/src/main/kotlin/com/example/demo/MainActivity.kt"],
+      "from": "publisher = \"Example\"",
+      "to": "publisher = \"{{publisher}}\""
+    },
+    {
+      "files": ["app/src/**/*.kt"],
+      "from": "com.example.demo",
+      "to": "{{package}}"
+    },
+    {
+      "files": ["app/src/main/res/values/strings.xml"],
+      "from": "Saveslot Demo",
+      "to": "{{displayName}}"
+    },
+    {
+      "files": ["settings.gradle.kts"],
+      "from": "saveslot-connector-demo",
+      "to": "{{projectSlug}}"
+    },
+    {
+      "files": ["settings.gradle.kts"],
+      "from": "file(\"sdk\")",
+      "to": "file(\"node_modules/{{packageName}}/sdk\")"
+    }
+  ],
+  "rename": [
+    {
+      "from": "app/src/main/kotlin/com/example/demo",
+      "to": "app/src/main/kotlin/{{packagePath}}"
+    }
+  ],
+  "gitignore": [
+    ".gradle/",
+    ".kotlin/",
+    "build/",
+    "local.properties",
+    ".idea/",
+    "*.iml",
+    ".DS_Store"
+  ],
+  "next": [
+    "cd {{dir}}",
+    "Open the project in Android Studio",
+    "Declare your slot in app/src/main/kotlin/{{packagePath}}/DemoProvider.kt",
+    "Build settings (minSdk, targetSdk, Kotlin, …) are in gradle/libs.versions.toml"
+  ]
+}
