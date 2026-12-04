@@ -60,7 +60,8 @@ struct WriteReceipt: Sendable {
     let replayed: Bool
     /// Per op: its `outcome`, for a write by source key.
     let outcomes: [JSONValue?]
-    /// Writes by source key: how many of its ops ended each way.
+    /// Writes by source key: how many of its ops ended each way (`external_key_summary`), and, for
+    /// revokes by source key, how many took a record away (`revoked`, optional).
     let summary: [String: JSONValue]?
 }
 

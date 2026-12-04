@@ -50,3 +50,22 @@ public struct WriteResult: Sendable, Hashable {
         self.pending = pending
     }
 }
+
+/// What a `revoke` did. Each record given is counted once, in `revoked`, `absent` or `replayed`.
+public struct RevokeResult: Sendable, Hashable {
+    /// Records given.
+    public var records: Int
+    /// Records taken away.
+    public var revoked: Int
+    /// Records that were not there, or already revoked.
+    public var absent: Int
+    /// Records in writes already applied under the same key.
+    public var replayed: Int
+
+    public init(records: Int = 0, revoked: Int = 0, absent: Int = 0, replayed: Int = 0) {
+        self.records = records
+        self.revoked = revoked
+        self.absent = absent
+        self.replayed = replayed
+    }
+}
