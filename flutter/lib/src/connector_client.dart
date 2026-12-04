@@ -3,8 +3,9 @@
 // `ConnectorProvider`. `build()` makes the one instance of the process; any file reaches it with
 // `ConnectorClient.instance`. It holds the internal `SaveslotClient` and does every saveslot
 // operation through it: at `init` it creates the slot the provider declares when it does not exist
-// and checks it when it does, and `write` turns the developer's `SlotRecord`s into writes: inserts,
-// or writes by source key for a table that declares one.
+// and checks it when it does, `write` turns the developer's `SlotRecord`s into writes: inserts,
+// or writes by source key for a table that declares one, and `revoke` tells that the source deleted
+// records, by source key.
 
 import 'dart:convert';
 
@@ -218,6 +219,92 @@ class ConnectorClient {
     return result();
   }
 
+  /// Tells that the source deleted these records: one revoke by source key for each, grouped by
+  /// table, at most [recordsPerWrite] to a write. Each record names its table and the values of
+  /// the table's source key (other fields are ignored). Only tables that declare a source key can
+  /// be revoked from. connector-core takes revokes by source key; the service does not yet and
+  /// refuses them.
+  ///
+  /// Before sending anything, throws `unknown_table` for a table `defineSchema` did not declare,
+  /// or `invalid_argument` for a record of a table without a source key, a record that lacks a key
+  /// field or has it null, or a key or task that cannot be sent. Once sending has started, an
+  /// error carries `written`, as for [write]; it counts only `records`.
+  ///
+  /// [key] makes a retry safe, as for [write]. Each part sends `<key>.revoke.<table>.<n>` as its
+  /// idempotency key. A record that was not there, or already revoked, is counted in `absent`.
+  /// [task] is `X-Task-Id`: what the revoke is part of; it defaults to the manifest's `id`.
+  Future<RevokeResult> revoke(List<SlotRecord> records, {String? key, String? task}) async {
+    _ready();
+    final byTable = <TableInfo, List<Map<String, Object?>>>{};
+    for (final (index, record) in records.indexed) {
+      final name = record.table();
+      final info = _tables[name.toLowerCase()];
+      if (info == null) {
+        throw SaveslotException('unknown_table', 'the connector did not declare a table $name');
+      }
+      final tableKey = _keys[name.toLowerCase()];
+      if (tableKey == null) {
+        throw SaveslotException(
+          'invalid_argument',
+          'record $index (table $name): only a table with a source key can be revoked from',
+          details: {'table': name, 'record': index},
+        );
+      }
+      final fields = _fieldsJson(
+        {
+          for (final e in record.fields().entries)
+            if (tableKey.contains(e.key)) e.key: e.value,
+        },
+        name,
+        index,
+      );
+      _keyOf(fields, tableKey, name, index);
+      (byTable[info] ??= []).add({
+        'intent': 'revoke',
+        'table': '${info.slot}.${info.table}',
+        'external_key': {for (final f in tableKey) f: fields[f]},
+      });
+    }
+    final revokeTask = task ?? manifest.id;
+    checkHeaderText('X-Task-Id', revokeTask);
+    // Every part and its key first, every key checked, so nothing is sent when one is unusable.
+    final parts = <(TableInfo, List<Object?>, String?)>[];
+    for (final MapEntry(key: info, value: ops) in byTable.entries) {
+      for (var from = 0, n = 0; from < ops.length; from += recordsPerWrite, n++) {
+        final partKey = key == null ? null : '$key.revoke.${info.table}.$n';
+        if (partKey != null) checkHeaderText('Idempotency-Key', partKey);
+        final end = from + recordsPerWrite < ops.length ? from + recordsPerWrite : ops.length;
+        parts.add((info, ops.sublist(from, end), partKey));
+      }
+    }
+    var revoked = 0, absent = 0, replayed = 0;
+    for (final (n, (info, ops, partKey)) in parts.indexed) {
+      WriteReceipt receipt;
+      try {
+        receipt = await _client.write(
+          {'sv': info.sv, 'ops': ops},
+          idempotencyKey: partKey,
+          task: revokeTask,
+        );
+      } on SaveslotException catch (e) {
+        throw _partError(e, WriteResult(records: records.length), n, parts.length);
+      }
+      if (receipt.replayed) {
+        replayed += ops.length;
+      } else {
+        final count = _revokedCount(receipt);
+        revoked += count;
+        absent += ops.length - count;
+      }
+    }
+    return RevokeResult(
+      records: records.length,
+      revoked: revoked,
+      absent: absent,
+      replayed: replayed,
+    );
+  }
+
   Future<void> _createIfMissing(DeclaredSchema schema) async {
     if (await _client.getSlot(schema.slot) != null) return;
     final receipt = await _client.submitDraft(newSlotDocument(schema), task: manifest.id);
@@ -332,6 +419,15 @@ Map<String, int> _keyedOutcomes(WriteReceipt receipt) {
     if (o is String && counts.containsKey(o)) counts[o] = counts[o]! + 1;
   }
   return counts;
+}
+
+/// How many of a write's revokes by source key took a record away: `external_key_summary.revoked`.
+/// Absent, or not a whole number, is 0, as in [_keyedOutcomes].
+int _revokedCount(WriteReceipt receipt) {
+  final n = receipt.summary?['revoked'];
+  // As JavaScript reads a number: 2.0 is the whole number 2.
+  if (n is num && n > 0 && n <= _maxSafeInteger && n == n.truncateToDouble()) return n.toInt();
+  return 0;
 }
 
 /// Whether two lists name the same fields, regardless of order and ASCII case; null is none.

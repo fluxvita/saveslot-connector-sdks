@@ -4,7 +4,9 @@
 // sent again under its key (and refuses other content under it as `invalid_argument` /
 // `idempotency_key_reuse`). Writes by source key end as the real service's would for a row nobody
 // else touched (created the first time, unchanged when the same, updated when not), or as `byKey`
-// says for a key. `changes` rewrites its answers on a path, as a later service would give them.
+// says for a key; a revoke by source key takes away the row its key found, and counts it in
+// `external_key_summary.revoked`. `changes` rewrites its answers on a path, as a later service would
+// give them.
 
 import 'dart:convert';
 
@@ -319,11 +321,20 @@ class FakeService {
           if ((op! as Map<String, Object?>).containsKey('external_key')) op as Map<String, Object?>,
       ];
       final summary = {'created': 0, 'updated': 0, 'unchanged': 0, 'pending': 0, 'skipped': 0};
+      if (keyed.any((op) => op['intent'] == 'revoke')) summary['revoked'] = 0;
       final outcomes = [
         for (final op in keyed)
           () {
             final id = jsonEncode(op['external_key']);
             final at = jsonEncode([op['table'], op['external_key']]);
+            if (op['intent'] == 'revoke') {
+              // A revoke takes away the row its key found; a key with no row is absent.
+              if (delivered.remove(at) != null) {
+                summary['revoked'] = summary['revoked']! + 1;
+                return {'outcome': 'revoked'};
+              }
+              return {'outcome': 'absent'};
+            }
             final set = jsonEncode(op['set']);
             final outcome =
                 byKey[id] ??
@@ -967,6 +978,176 @@ void main() {
         expect(c.initialized, isTrue);
       },
     );
+  });
+
+  group('revokes by source key', () {
+    test(
+      "revokes by source key, grouped by table, at most 100 to a write, with the slot's version",
+      () async {
+        const keyedNotes = TableDefinition(
+          name: 'notes',
+          description: 'Notes keyed by their text',
+          time: TableTime.none,
+          fields: [FieldDefinition('text', FieldType.text, 'The note')],
+          externalKey: ['text'],
+        );
+        final state = ridesState();
+        final service = FakeService((
+          state.$1,
+          [
+            state.$2[0],
+            ('notes', ['text'], ['text']),
+          ],
+        ));
+        final sdk = base(service, MailProvider([rides, keyedNotes])).build();
+        await sdk.init();
+        // Other fields are ignored; the key fields go in the key's order.
+        await sdk.revoke(
+          [
+            for (var i = 0; i < 150; i++) Ride('r-$i', i, {'note': 'ignored'}),
+            Note('old', {'extra': 1}),
+          ],
+          key: 'del-1',
+          task: '清理',
+        );
+        final posts = service.posts();
+        expect(posts.map((p) => p.headers['idempotency-key']), [
+          'del-1.revoke.rides.0',
+          'del-1.revoke.rides.1',
+          'del-1.revoke.notes.0',
+        ]);
+        expect(
+          posts.map((p) => ((p.body! as Map<String, Object?>)['ops']! as List<Object?>).length),
+          [100, 50, 1],
+        );
+        expect(posts.map((p) => p.headers['x-task-id']), ['清理', '清理', '清理']);
+        final first = posts[0].body! as Map<String, Object?>;
+        expect(first['sv'], 2);
+        expect((first['ops']! as List<Object?>)[0], {
+          'intent': 'revoke',
+          'table': 'mail.rides',
+          'external_key': {'origin': 'app', 'ride_id': 'r-0'},
+        });
+        expect(posts[2].body, {
+          'sv': 2,
+          'ops': [
+            {
+              'intent': 'revoke',
+              'table': 'mail.notes',
+              'external_key': {'text': 'old'},
+            },
+          ],
+        });
+      },
+    );
+
+    test(
+      'revoke without a key sends a new idempotency key each call, and the manifest id as task',
+      () async {
+        final service = FakeService(ridesState());
+        final sdk = base(service, MailProvider([rides, notes])).build();
+        await sdk.init();
+        await sdk.revoke([Ride('r-1', 1)]);
+        await sdk.revoke([Ride('r-1', 1)]);
+        final [a, b] = service.posts();
+        expect(a.headers['idempotency-key'], isNot(b.headers['idempotency-key']));
+        expect(a.headers['x-task-id'], 'com.example.mail');
+      },
+    );
+
+    test('counts each revoke once: revoked, absent, or replayed', () async {
+      final service = FakeService(ridesState());
+      final sdk = base(service, MailProvider([rides, notes])).build();
+      await sdk.init();
+      await sdk.write([Ride('r-1', 10), Ride('r-2', 20)]);
+      final gone = [Ride('r-1', 0), Ride('r-2', 0), Ride('r-3', 0)];
+      expect(
+        await sdk.revoke(gone, key: 'd'),
+        const RevokeResult(records: 3, revoked: 2, absent: 1),
+      );
+      expect(await sdk.revoke(gone, key: 'd'), const RevokeResult(records: 3, replayed: 3));
+      // Already revoked: absent.
+      expect(await sdk.revoke([Ride('r-1', 0)]), const RevokeResult(records: 1, absent: 1));
+      // Replayed parts count all their ops, the others as the service answered.
+      final many = [for (var i = 0; i < 150; i++) Ride('x-$i', 0)];
+      await sdk.revoke(many.sublist(0, 100), key: 'm');
+      expect(
+        await sdk.revoke(many, key: 'm'),
+        const RevokeResult(records: 150, absent: 50, replayed: 100),
+      );
+    });
+
+    test('counts a receipt without revoked as all absent', () async {
+      final service = FakeService(
+        ridesState(),
+        changes: {
+          '/v1/writes': (b) {
+            final summary = b['external_key_summary'];
+            if (summary is! Map<String, Object?>) return b;
+            return {
+              ...b,
+              'external_key_summary': {...summary}..remove('revoked'),
+            };
+          },
+        },
+      );
+      final sdk = base(service, MailProvider([rides, notes])).build();
+      await sdk.init();
+      await sdk.write([Ride('r-1', 10)]);
+      expect(await sdk.revoke([Ride('r-1', 0)]), const RevokeResult(records: 1, absent: 1));
+    });
+
+    test('revoke refuses before init, a table not declared, and a table without a source key, '
+        'sending nothing', () async {
+      final service = FakeService(ridesState());
+      final sdk = base(service, MailProvider([rides, notes])).build();
+      expect((await caught(() => sdk.revoke([Ride('r-1', 1)])))?.code, 'not_initialized');
+      await sdk.init();
+      expect((await caught(() => sdk.revoke([Ride('r-1', 1), Lap()])))?.code, 'unknown_table');
+      final unkeyed = await caught(() => sdk.revoke([Ride('r-1', 1), Note('hi')]));
+      expect(unkeyed?.code, 'invalid_argument');
+      expect(unkeyed?.details, {'table': 'notes', 'record': 1});
+      expect(
+        (await caught(() => sdk.revoke([Ride('r-1', 1)], task: ' padded ')))?.code,
+        'invalid_argument',
+      );
+      // `<key>.revoke.rides.0` is 257 characters.
+      expect(
+        (await caught(() => sdk.revoke([Ride('r-1', 1)], key: 'k' * 242)))?.code,
+        'invalid_argument',
+      );
+      expect(service.posts(), isEmpty);
+    });
+
+    test('revoke refuses a record without a key field, or with it null, sending nothing', () async {
+      final service = FakeService(ridesState());
+      final sdk = base(service, MailProvider([rides, notes])).build();
+      await sdk.init();
+      final noId = RecordOf('rides', {'origin': 'app'});
+      final missing = await caught(() => sdk.revoke([Ride('r-1', 1), noId]));
+      expect(missing?.code, 'invalid_argument');
+      expect(missing?.details, {'table': 'rides', 'record': 1, 'field': 'ride_id'});
+      final nulled = await caught(
+        () => sdk.revoke([
+          Ride('r-1', 1, {'origin': null}),
+        ]),
+      );
+      expect(nulled?.code, 'invalid_argument');
+      expect(nulled?.details, {'table': 'rides', 'record': 0, 'field': 'origin'});
+      expect(service.posts(), isEmpty);
+    });
+
+    test('revoke gives the records given with any error once sending has started', () async {
+      final sdk = base(
+        FakeService(ridesState(), statuses: [200, 200, 200, 200, 401]),
+        MailProvider([rides, notes]),
+      ).build();
+      await sdk.init();
+      final error = await caught(() => sdk.revoke([for (var i = 0; i < 150; i++) Ride('r-$i', 0)]));
+      expect(error?.code, 'unauthenticated');
+      expect(error?.status, 401);
+      expect(error?.written, const WriteResult(records: 150));
+    });
   });
 
   group('answers from a later service', () {
