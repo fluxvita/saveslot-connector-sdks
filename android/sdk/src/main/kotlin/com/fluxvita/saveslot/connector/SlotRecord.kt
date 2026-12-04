@@ -51,3 +51,15 @@ data class WriteResult(
     /** Items left for the user to resolve (conflicts, confirmations, suspected duplicates). */
     val pending: Int = 0,
 )
+
+/** What a `revoke` did. Each record given is counted once, in [revoked], [absent] or [replayed]. */
+data class RevokeResult(
+    /** Records given. */
+    val records: Int = 0,
+    /** Records taken away. */
+    val revoked: Int = 0,
+    /** Records that were not there, or already revoked. */
+    val absent: Int = 0,
+    /** Records in writes already applied under the same key. */
+    val replayed: Int = 0,
+)
