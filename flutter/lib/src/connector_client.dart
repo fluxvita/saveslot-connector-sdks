@@ -27,6 +27,72 @@ const int recordsPerWrite = 100;
 /// The characters of a bearer token (RFC 6750 §2.1, `b64token`).
 final RegExp _token = RegExp(r'^[A-Za-z0-9\-._~+/]+=*$');
 
+/// Drafts sent again when another one changed the slot first (`draft_outdated`), before giving up.
+const int _draftAttempts = 3;
+
+/// A draft adding to the slot that waits for the user's confirmation, and the tables it adds to.
+class PendingDraft {
+  /// The draft's ID.
+  final String draft;
+
+  /// The declared tables the draft adds, or adds fields to: not written to until it applies.
+  final List<String> tables;
+
+  const PendingDraft({required this.draft, required this.tables});
+
+  @override
+  bool operator ==(Object other) =>
+      other is PendingDraft &&
+      other.draft == draft &&
+      other.tables.length == tables.length &&
+      [for (var i = 0; i < tables.length; i++) other.tables[i] == tables[i]].every((same) => same);
+
+  @override
+  int get hashCode => Object.hash(draft, Object.hashAll(tables));
+
+  @override
+  String toString() => 'PendingDraft(draft: $draft, tables: $tables)';
+}
+
+/// What `init` found.
+class InitResult {
+  /// A draft `init` sent to add tables or optional fields, still waiting for the user's
+  /// confirmation; `null` when none waits. Its tables are not written to until it applies: call
+  /// `init()` again to find out.
+  final PendingDraft? pending;
+
+  const InitResult({required this.pending});
+
+  @override
+  bool operator ==(Object other) => other is InitResult && other.pending == pending;
+
+  @override
+  int get hashCode => pending.hashCode;
+
+  @override
+  String toString() => 'InitResult(pending: $pending)';
+}
+
+/// Declared optional fields one of the slot's tables lacks.
+typedef _MissingFields = ({TableDefinition declared, TableInfo info, List<FieldDefinition> fields});
+
+/// How a slot differs from what `defineSchema` declares.
+class _Difference {
+  /// The declared tables the slot has, as it has them.
+  final List<TableInfo> infos;
+
+  /// Declared tables the slot lacks.
+  final List<TableDefinition> missingTables;
+
+  /// Declared optional fields the slot's tables lack.
+  final List<_MissingFields> missingFields;
+
+  /// What cannot be added: required fields the slot lacks, another source key.
+  final List<Map<String, Object?>> problems;
+
+  const _Difference(this.infos, this.missingTables, this.missingFields, this.problems);
+}
+
 class ConnectorClient {
   static ConnectorClient? _instance;
 
@@ -41,7 +107,10 @@ class ConnectorClient {
   /// The source key of each declared table that has one, as declared, by lower-case name.
   final Map<String, List<String>> _keys = {};
   bool _initialized = false;
-  Future<void>? _initializing;
+  Future<InitResult>? _initializing;
+
+  /// A draft adding to the slot, sent by this instance, that waits for the user's confirmation.
+  PendingDraft? _pending;
 
   ConnectorClient._(this.manifest, this._provider, this._client);
 
@@ -83,29 +152,49 @@ class ConnectorClient {
   /// 2. reads the slot, which also checks that the service answers and accepts the credential;
   /// 3. when the slot does not exist, creates it with all its tables in one schema draft (the
   ///    credential needs `saveslot.schema` and must not be limited to other slots);
-  /// 4. checks that every declared table is there with the declared fields and the declared source
+  /// 4. when the slot exists and lacks declared tables, or declared optional fields of its tables,
+  ///    adds them in one schema draft on the slot's current schema (`base_version`), listing only
+  ///    the tables it adds or adds fields to, each as the slot has it with the new fields after its
+  ///    own (the credential needs `saveslot.schema`). When another draft changed the slot first, it
+  ///    reads the slot again and drafts again on that;
+  /// 5. checks that every declared table is there with the declared fields and the declared source
   ///    key (none when none is declared), and throws `schema_mismatch` when not, changing nothing.
   ///    It compares names only, not field types or whether a field is required: a field of another
   ///    type in an existing slot shows at `write`, as the service's refusal.
   ///
-  /// This version cannot change a slot that exists: the service refuses such a draft
-  /// (`not_in_this_version`). A creation that waits for the user's confirmation throws
-  /// `schema_pending`. Every other operation refuses with `not_initialized` until this has
-  /// succeeded. Calling it again after it succeeded does nothing; after it failed, it starts
+  /// Only new tables and new optional fields are added. A declared field the slot lacks that is
+  /// required, a source key other than the slot's, and every other difference are
+  /// `schema_mismatch`, found before anything is sent: declare what the slot has, or write to a new
+  /// slot. A service that refuses `labels` (the service itself: only connector-core keeps them)
+  /// gets the draft again without them.
+  ///
+  /// A creation that waits for the user's confirmation throws `schema_pending`. A draft adding to
+  /// the slot that waits for it (the service asks for it when a field is added to a table that has
+  /// rows) does not: `init` completes with it in [InitResult.pending], the tables it adds to are
+  /// not written to (`write` and `revoke` throw `schema_pending`), and the other tables are written
+  /// as usual. Calling `init` again reads the slot again, without sending the draft again, and
+  /// clears [pending] once it applied.
+  ///
+  /// Every other operation refuses with `not_initialized` until this has succeeded. Calling it
+  /// again after it succeeded, with nothing pending, does nothing; after it failed, it starts
   /// again. Calls made at once share one attempt.
-  Future<void> init() {
-    if (_initialized) return Future.value();
+  Future<InitResult> init() {
+    if (_initialized && _pending == null) return Future.value(const InitResult(pending: null));
     return _initializing ??= () async {
       try {
         final schema = _provider.defineSchema(SchemaBuilder()).declared();
         await _createIfMissing(schema);
-        await _loadTables(schema);
+        await _loadTables(schema, await _growIfNeeded(schema));
         _initialized = true;
+        return InitResult(pending: _pending);
       } finally {
         _initializing = null;
       }
     }();
   }
+
+  /// A draft adding to the slot that waits for the user's confirmation, or `null`.
+  PendingDraft? get pending => _pending;
 
   /// Writes records grouped by table, at most [recordsPerWrite] to a write. Before sending
   /// anything, throws `unknown_table` for a table `defineSchema` did not declare, or
@@ -133,6 +222,7 @@ class ConnectorClient {
     final seenKeys = <TableInfo, Map<String, int>>{};
     for (final (index, record) in records.indexed) {
       final name = record.table();
+      _checkNotWaiting(name);
       final info = _tables[name.toLowerCase()];
       if (info == null) {
         throw SaveslotException('unknown_table', 'the connector did not declare a table $name');
@@ -238,6 +328,7 @@ class ConnectorClient {
     final byTable = <TableInfo, List<Map<String, Object?>>>{};
     for (final (index, record) in records.indexed) {
       final name = record.table();
+      _checkNotWaiting(name);
       final info = _tables[name.toLowerCase()];
       if (info == null) {
         throw SaveslotException('unknown_table', 'the connector did not declare a table $name');
@@ -307,7 +398,7 @@ class ConnectorClient {
 
   Future<void> _createIfMissing(DeclaredSchema schema) async {
     if (await _client.getSlot(schema.slot) != null) return;
-    final receipt = await _client.submitDraft(newSlotDocument(schema), task: manifest.id);
+    final receipt = await _submit(newSlotDocument(schema));
     if (receipt.outcome != 'applied') {
       throw SaveslotException(
         'schema_pending',
@@ -317,7 +408,81 @@ class ConnectorClient {
     }
   }
 
-  Future<void> _loadTables(DeclaredSchema schema) async {
+  /// A schema draft; without labels when the service refuses them.
+  Future<DraftReceipt> _submit(Map<String, Object?> document) async {
+    try {
+      return await _client.submitDraft(document, task: manifest.id);
+    } on SaveslotException catch (e) {
+      // The service itself keeps no labels (only connector-core does) and refuses the key: the
+      // draft is sent without them.
+      if (!_refusesLabels(e)) rethrow;
+      return _client.submitDraft(withoutLabels(document), task: manifest.id);
+    }
+  }
+
+  /// Adds the declared tables, and the declared optional fields of its tables, that the slot
+  /// lacks, in one draft on its current schema. Anything else that differs is `schema_mismatch`,
+  /// before anything is sent. Not sent again while a draft this instance sent waits for the user.
+  /// The slot as last read, when no draft was applied since: what [_loadTables] takes.
+  Future<_Difference?> _growIfNeeded(DeclaredSchema schema) async {
+    for (var attempt = 1; ; attempt++) {
+      final diff = await _compare(schema);
+      if (diff.problems.isNotEmpty) throw _mismatch(schema.slot, diff.problems);
+      if (diff.missingTables.isEmpty && diff.missingFields.isEmpty) {
+        _pending = null;
+        return diff;
+      }
+      if (_pending != null) return diff;
+      final document = (await _client.getSchema(schema.slot)).document;
+      final tables = [
+        for (final t in document['tables']! as List<Object?>)
+          if (t is Map<String, Object?>) t,
+      ];
+      final listed = <Map<String, Object?>>[];
+      for (final (declared: _, :info, :fields) in diff.missingFields) {
+        final table = tables.where((t) {
+          final name = t['name'];
+          return name is String && name.toLowerCase() == info.table.toLowerCase();
+        }).firstOrNull;
+        final had = table?['fields'];
+        if (table == null || had is! List<Object?>) {
+          throw SaveslotException(
+            'bad_reply',
+            'the schema of the slot ${schema.slot} has no table ${info.table}',
+          );
+        }
+        listed.add({
+          ...table,
+          'fields': [...had, for (final f in fields) fieldDocument(f)],
+        });
+      }
+      for (final t in diff.missingTables) {
+        listed.add(tableDocument(t));
+      }
+      DraftReceipt receipt;
+      try {
+        receipt = await _submit({...document, 'tables': listed});
+      } on SaveslotException catch (e) {
+        // Another draft changed the slot since it was read (another installation of the connector
+        // adding the same): read it again, and draft again on what it has now.
+        if (attempt < _draftAttempts && _changedMeanwhile(e)) continue;
+        rethrow;
+      }
+      if (receipt.outcome == 'applied') return null;
+      _pending = PendingDraft(
+        draft: receipt.draft,
+        tables: [
+          for (final m in diff.missingFields) m.declared.name,
+          for (final t in diff.missingTables) t.name,
+        ],
+      );
+      return diff;
+    }
+  }
+
+  /// How the slot differs from what `defineSchema` declares: what can be added (declared tables
+  /// it lacks, declared optional fields its tables lack) and what cannot (`problems`).
+  Future<_Difference> _compare(DeclaredSchema schema) async {
     final slot = await _client.getSlot(schema.slot);
     if (slot == null) {
       throw SaveslotException(
@@ -329,22 +494,35 @@ class ConnectorClient {
     bool has(String name) => slot.tables.any((t) => t.$1.toLowerCase() == name.toLowerCase());
     final present = schema.tables.where((t) => has(t.name)).map((t) => t.name).toList();
     final infos = await _client.getTables(schema.slot, present);
+    final missingTables = <TableDefinition>[];
+    final missingFields = <_MissingFields>[];
     final problems = <Map<String, Object?>>[];
     for (final declared in schema.tables) {
       final info = infos
           .where((i) => i.table.toLowerCase() == declared.name.toLowerCase())
           .firstOrNull;
       if (info == null) {
-        problems.add({'table': declared.name, 'missing': true});
+        missingTables.add(declared);
         continue;
       }
       final have = info.fields.map((f) => f.toLowerCase()).toSet();
-      final missingFields = [
+      final missing = [
         for (final f in declared.fields)
-          if (!have.contains(f.name.toLowerCase())) f.name,
+          if (!have.contains(f.name.toLowerCase())) f,
       ];
-      if (missingFields.isNotEmpty) {
-        problems.add({'table': declared.name, 'missingFields': missingFields});
+      final required = [
+        for (final f in missing)
+          if (f.required == true) f.name,
+      ];
+      if (required.isNotEmpty) {
+        problems.add({'table': declared.name, 'missingFields': required, 'required': true});
+      }
+      final optional = [
+        for (final f in missing)
+          if (f.required != true) f,
+      ];
+      if (optional.isNotEmpty) {
+        missingFields.add((declared: declared, info: info, fields: optional));
       }
       if (!_sameFields(declared.externalKey, info.externalKey)) {
         problems.add({
@@ -353,18 +531,29 @@ class ConnectorClient {
         });
       }
     }
-    if (problems.isNotEmpty) {
-      throw SaveslotException(
-        'schema_mismatch',
-        'the slot ${schema.slot} lacks tables or fields defineSchema declares, or has another '
-            'source key; this version cannot change an existing slot: declare what the slot has, '
-            'or write to a new slot',
-        details: {'tables': problems},
-      );
+    return _Difference(infos, missingTables, missingFields, problems);
+  }
+
+  /// Takes the slot's tables ([read], or read now), once nothing that cannot wait differs.
+  Future<void> _loadTables(DeclaredSchema schema, _Difference? read) async {
+    final diff = read ?? await _compare(schema);
+    final waiting = {for (final t in _pending?.tables ?? const <String>[]) t.toLowerCase()};
+    final problems = [...diff.problems];
+    for (final t in diff.missingTables) {
+      if (!waiting.contains(t.name.toLowerCase())) problems.add({'table': t.name, 'missing': true});
     }
+    for (final (:declared, info: _, :fields) in diff.missingFields) {
+      if (!waiting.contains(declared.name.toLowerCase())) {
+        problems.add({
+          'table': declared.name,
+          'missingFields': [for (final f in fields) f.name],
+        });
+      }
+    }
+    if (problems.isNotEmpty) throw _mismatch(schema.slot, problems);
     _tables
       ..clear()
-      ..addEntries(infos.map((i) => MapEntry(i.table.toLowerCase(), i)));
+      ..addEntries(diff.infos.map((i) => MapEntry(i.table.toLowerCase(), i)));
     _keys
       ..clear()
       ..addEntries([
@@ -373,9 +562,46 @@ class ConnectorClient {
       ]);
   }
 
+  /// `schema_pending` for a table a draft waiting for the user adds, or adds fields to.
+  void _checkNotWaiting(String table) {
+    final pending = _pending;
+    if (pending == null) return;
+    if (!pending.tables.any((t) => t.toLowerCase() == table.toLowerCase())) return;
+    throw SaveslotException(
+      'schema_pending',
+      'the table $table is not written to until the draft adding to it is confirmed: call init() '
+          'again to find out',
+      details: {'draft': pending.draft, 'table': table},
+    );
+  }
+
   void _ready() {
     if (!_initialized) throw const SaveslotException('not_initialized', 'call init() first');
   }
+}
+
+/// `schema_mismatch`: what the slot lacks or has otherwise, that `init` does not add.
+SaveslotException _mismatch(String slot, List<Map<String, Object?>> problems) => SaveslotException(
+  'schema_mismatch',
+  'the slot $slot lacks tables or fields defineSchema declares that cannot be added (a required '
+      'field), or has another source key: only new tables and new optional fields are added to an '
+      'existing slot; declare what the slot has, or write to a new slot',
+  details: {'tables': problems},
+);
+
+/// A draft refused because the slot changed since it was read, or already has what it adds.
+bool _changedMeanwhile(SaveslotException e) =>
+    e.code == 'draft_outdated' ||
+    (e.code == 'invalid_argument' && e.details?['reason'] == 'no_change');
+
+/// A refusal of a draft for its `labels`: a service that does not take the key.
+bool _refusesLabels(SaveslotException e) {
+  if (e.code != 'invalid_argument') return false;
+  // An unknown key, not a label refused for its value: a service that keeps labels and refuses
+  // one is told as it is, rather than all of them dropped.
+  if (e.details?['reason'] != 'malformed') return false;
+  final param = e.details?['param'];
+  return param is String && RegExp(r'(^|/)labels$').hasMatch(param);
 }
 
 /// A write by source key of one record: the key fields in `external_key`, the rest in `set`, as

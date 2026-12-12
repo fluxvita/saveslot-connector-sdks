@@ -1,6 +1,8 @@
 // `ConnectorClient` against a fake service, as connector-ts's connector-client.test.ts. The fake
-// refuses what today's service refuses (a draft with `base_version` or `aliases`: 501
-// `not_in_this_version`), lists tables with `kind` `base` and their source key, replays a write
+// refuses what today's service refuses (a draft with `aliases`: 501 `not_in_this_version`), takes a
+// draft on the slot's version that adds tables and fields (`draft_outdated` on another version),
+// refuses `labels` as an unknown key when `refuseLabels` says so, lists tables with `kind` `base`
+// and their source key, replays a write
 // sent again under its key (and refuses other content under it as `invalid_argument` /
 // `idempotency_key_reuse`). Writes by source key end as the real service's would for a row nobody
 // else touched (created the first time, unchanged when the same, updated when not), or as `byKey`
@@ -182,12 +184,25 @@ class FakeService {
   /// Per table and source key (as JSON): the `set` last delivered, as JSON.
   final delivered = <String, String>{};
 
+  /// How a draft on the slot's version ends.
+  final String growOutcome;
+
+  /// Before the first draft on the slot's version: another installation adds the same first, so
+  /// that draft is outdated.
+  bool raced;
+
+  /// Refuses a draft with `labels` as the service itself does: a key it does not know.
+  final bool refuseLabels;
+
   FakeService(
     this.slot, {
     this.draftOutcome = 'applied',
     List<int> statuses = const [],
     this.byKey = const {},
     this.changes = const {},
+    this.growOutcome = 'applied',
+    this.raced = false,
+    this.refuseLabels = false,
   }) : statuses = [...statuses];
 
   late final http = fakeHttp(seen, answer);
@@ -271,9 +286,106 @@ class FakeService {
         ],
       });
     }
+    if (uri.path == '/v1/slots/mail/schema' && current != null) {
+      return json(200, {
+        'level': 'schema',
+        'slot': 'mail',
+        'sv': current.$1,
+        'document': {
+          'slot': 'mail',
+          'base_version': current.$1,
+          'timezone': 'Asia/Shanghai',
+          'tables': [
+            for (final t in current.$2)
+              {
+                'name': t.$1,
+                'id': 't_${t.$1}',
+                'kind': 'base',
+                'fields': [
+                  for (final f in t.$2) {'name': f, 'id': 'f_$f', 'type': 'text'},
+                ],
+                if (t.$3 != null) 'external_key': t.$3,
+              },
+          ],
+        },
+      });
+    }
+    if (uri.path == '/v1/drafts' && refuseLabels) {
+      final document = (req.body! as Map<String, Object?>)['document']! as Map<String, Object?>;
+      for (final (i, t) in (document['tables']! as List<Object?>).indexed) {
+        if ((t! as Map<String, Object?>).containsKey('labels')) {
+          return json(400, {
+            'error': {
+              'code': 'invalid_argument',
+              'reason': 'malformed',
+              'param': 'tables/$i/labels',
+              'message': 'unknown key',
+            },
+          });
+        }
+      }
+    }
+    if (uri.path == '/v1/drafts' &&
+        ((req.body! as Map<String, Object?>)['document']!
+                as Map<String, Object?>)['base_version'] !=
+            null) {
+      final document = (req.body! as Map<String, Object?>)['document']! as Map<String, Object?>;
+      if (current == null) {
+        return json(404, {
+          'error': {'code': 'not_found', 'message': 'no slot'},
+        });
+      }
+      SlotState grow(SlotState state) {
+        final tables = [
+          for (final t in state.$2) (t.$1, [...t.$2], t.$3),
+        ];
+        for (final t in (document['tables']! as List<Object?>).cast<Map<String, Object?>>()) {
+          final fields = [
+            for (final f in t['fields']! as List<Object?>)
+              (f! as Map<String, Object?>)['name']! as String,
+          ];
+          final at = tables.indexWhere((x) => x.$1 == t['name']);
+          if (at < 0) {
+            tables.add((
+              t['name']! as String,
+              fields,
+              (t['external_key'] as List<Object?>?)?.cast<String>(),
+            ));
+          } else {
+            tables[at] = (tables[at].$1, fields, tables[at].$3);
+          }
+        }
+        return (state.$1 + 1, tables);
+      }
+
+      var now = current;
+      if (raced) {
+        raced = false;
+        slot = now = grow(now);
+      }
+      if (document['base_version'] != now.$1) {
+        return json(409, {
+          'error': {
+            'code': 'draft_outdated',
+            'reason': 'base_version',
+            'current_sv': now.$1,
+            'message': 'outdated',
+          },
+        });
+      }
+      final target = now.$1 + 1;
+      if (growOutcome == 'applied') slot = grow(now);
+      return json(200, {
+        'draft': 'dr_2',
+        'slot': 'mail',
+        'slot_id': 'sl_mail',
+        'target_sv': target,
+        'outcome': growOutcome,
+        if (growOutcome == 'applied') 'sv': target,
+      });
+    }
     if (uri.path == '/v1/drafts') {
       final document = (req.body! as Map<String, Object?>)['document']! as Map<String, Object?>;
-      if (document['base_version'] != null) return later('base_version');
       final listed = (document['tables']! as List<Object?>).cast<Map<String, Object?>>();
       for (final (i, t) in listed.indexed) {
         if (t.containsKey('aliases')) return later('tables/$i/aliases');
@@ -563,6 +675,62 @@ void main() {
     });
 
     test(
+      "sends each table's and field's labels with the draft, the common fields' included",
+      () async {
+        final service = FakeService(null);
+        final labelled = TableDefinition(
+          name: messages.name,
+          description: messages.description,
+          labels: const {'en': 'Messages', 'zh-CN': '邮件'},
+          time: messages.time,
+          fields: [...messages.fields, CommonFields.sourceApp],
+        );
+        await base(
+          service,
+          SchemaOf((s) => s.addSlot('mail', 'Asia/Shanghai').addTable(labelled)),
+        ).build().init();
+        final drafts = service.posts();
+        expect(drafts, hasLength(1));
+        final document =
+            (drafts[0].body! as Map<String, Object?>)['document']! as Map<String, Object?>;
+        final table = (document['tables']! as List<Object?>)[0]! as Map<String, Object?>;
+        expect(table['labels'], {'en': 'Messages', 'zh-CN': '邮件'});
+        expect((table['fields']! as List<Object?>).last, {
+          'name': 'source_app',
+          'type': 'text',
+          'description': 'The app that wrote it',
+          'labels': {'en': 'App', 'zh-CN': '来源应用', 'zh-TW': '來源應用程式'},
+        });
+      },
+    );
+
+    test(
+      'makes the slot without the labels when the service refuses them, as a key it does not know',
+      () async {
+        final service = FakeService(null, refuseLabels: true);
+        final labelled = TableDefinition(
+          name: messages.name,
+          description: messages.description,
+          labels: const {'en': 'Messages', 'zh-CN': '邮件'},
+          time: messages.time,
+          fields: [...messages.fields, CommonFields.device],
+        );
+        final sdk = base(
+          service,
+          SchemaOf((s) => s.addSlot('mail', 'Asia/Shanghai').addTable(labelled)),
+        ).build();
+        expect(await sdk.init(), const InitResult(pending: null));
+        final drafts = service.posts();
+        // Refused once for the labels, then made without them.
+        expect(drafts, hasLength(2));
+        expect(drafts[0].raw, contains('"labels"'));
+        expect(drafts[1].raw, isNot(contains('"labels"')));
+        expect(drafts[1].raw, contains('"device"'));
+        expect(sdk.initialized, isTrue);
+      },
+    );
+
+    test(
       'creates nothing when the slot has every table, even when init is called at once twice',
       () async {
         final service = FakeService(mailState());
@@ -577,11 +745,63 @@ void main() {
       },
     );
 
-    test('reports a missing table or field and changes nothing', () async {
+    test(
+      "adds a missing table and missing optional fields in one draft on the slot's version",
+      () async {
+        final service = FakeService((
+          3,
+          [
+            ('messages', ['message_id', 'received_at'], null),
+          ],
+        ));
+        final sdk = base(service).build();
+        expect(await sdk.init(), const InitResult(pending: null));
+        expect(sdk.initialized, isTrue);
+        final drafts = service.posts();
+        expect(drafts, hasLength(1));
+        final document = (drafts[0].body! as Map<String, Object?>)['document'];
+        // The slot's document as the service gave it, listing only what changes: the table it has
+        // with its fields and IDs as they are and the new one after them, and the new table.
+        expect(document, {
+          'slot': 'mail',
+          'base_version': 3,
+          'timezone': 'Asia/Shanghai',
+          'tables': [
+            {
+              'name': 'messages',
+              'id': 't_messages',
+              'kind': 'base',
+              'fields': [
+                {'name': 'message_id', 'id': 'f_message_id', 'type': 'text'},
+                {'name': 'received_at', 'id': 'f_received_at', 'type': 'text'},
+                {'name': 'subject', 'type': 'text', 'description': 'The subject'},
+              ],
+            },
+            {
+              'name': 'notes',
+              'kind': 'base',
+              'description': 'A note about the mailbox',
+              'time': {'type': 'none'},
+              'fields': [
+                {'name': 'text', 'type': 'text', 'description': 'The note'},
+              ],
+            },
+          ],
+        });
+        // Written to at the new version.
+        await sdk.write([Note('hello'), const MailMessage('m1', 'Hi')]);
+        expect(
+          [for (final p in service.posts().skip(1)) (p.body! as Map<String, Object?>)['sv']],
+          [4, 4],
+        );
+      },
+    );
+
+    test('reports a missing required field and changes nothing', () async {
       final service = FakeService((
         3,
         [
-          ('messages', ['message_id', 'received_at'], null),
+          ('messages', ['message_id', 'subject'], null),
         ],
       ));
       final sdk = base(service).build();
@@ -591,15 +811,97 @@ void main() {
         'tables': [
           {
             'table': 'messages',
-            'missingFields': ['subject'],
+            'missingFields': ['received_at'],
+            'required': true,
           },
-          {'table': 'notes', 'missing': true},
         ],
       });
       expect(error?.message, isNot(contains('updateTable')));
       expect(sdk.initialized, isFalse);
       expect(service.posts(), isEmpty);
     });
+
+    test(
+      'drafts again on the slot as it is when another draft changed it first, and adds nothing twice',
+      () async {
+        final service = FakeService((
+          3,
+          [
+            ('messages', ['message_id', 'received_at', 'subject'], null),
+          ],
+        ), raced: true);
+        final sdk = base(service).build();
+        expect(await sdk.init(), const InitResult(pending: null));
+        // The first draft was outdated; read again, the slot had the table: nothing more sent.
+        expect(service.posts(), hasLength(1));
+        await sdk.write([Note('hello')]);
+        expect((service.posts()[1].body! as Map<String, Object?>)['sv'], 4);
+      },
+    );
+
+    test('gives up after drafts outdated again and again', () async {
+      var n = 0;
+      final service = FakeService((
+        3,
+        [
+          ('messages', ['message_id', 'received_at', 'subject'], null),
+        ],
+      ));
+      final outdated = fakeHttp(service.seen, (req) {
+        if (req.method == 'POST' && req.path == '/v1/drafts') {
+          n++;
+          return service.json(409, {
+            'error': {'code': 'draft_outdated', 'reason': 'base_version', 'message': 'x'},
+          });
+        }
+        return service.answer(req);
+      });
+      final sdk = base(null).setHttpClient(outdated).build();
+      final error = await caught(sdk.init);
+      expect(error?.code, 'draft_outdated');
+      expect(error?.status, 409);
+      expect(n, 3);
+      expect(sdk.initialized, isFalse);
+    });
+
+    test(
+      'when adding waits for the user: writes the other tables, not those, and does not send it again',
+      () async {
+        final service = FakeService((
+          3,
+          [
+            ('messages', ['message_id', 'received_at'], null),
+            ('notes', ['text'], null),
+          ],
+        ), growOutcome: 'pending');
+        final sdk = base(service).build();
+        const waiting = InitResult(
+          pending: PendingDraft(draft: 'dr_2', tables: ['messages']),
+        );
+        expect(await sdk.init(), waiting);
+        expect(sdk.initialized, isTrue);
+        expect(sdk.pending, waiting.pending);
+        final error = await caught(() => sdk.write([const MailMessage('m1', 'Hi')]));
+        expect(error?.code, 'schema_pending');
+        expect(error?.details, {'draft': 'dr_2', 'table': 'messages'});
+        await sdk.write([Note('hello')]);
+        // Asked again: still waiting, and the draft is not sent again (it would replace the one
+        // the user is asked about).
+        expect(await sdk.init(), waiting);
+        expect(service.posts().where((p) => p.path == '/v1/drafts'), hasLength(1));
+        // The user confirmed it.
+        service.slot = (
+          4,
+          [
+            ('messages', ['message_id', 'received_at', 'subject'], null),
+            ('notes', ['text'], null),
+          ],
+        );
+        expect(await sdk.init(), const InitResult(pending: null));
+        expect(sdk.pending, isNull);
+        await sdk.write([const MailMessage('m1', 'Hi')]);
+      },
+    );
 
     test("stops when creating waits for the user's confirmation", () async {
       final sdk = base(FakeService(null, draftOutcome: 'pending')).build();
@@ -625,6 +927,31 @@ void main() {
         (s) => s.addSlot('mail', 'UTC'),
         (s) => s.addSlot('mail', 'UTC').addSlot('other', 'UTC'),
         (s) => s.addSlot('mail', 'UTC').addTable(messages).addTable(messages.renamed('Messages')),
+        // A label under something that is not a language tag.
+        (s) => s
+            .addSlot('mail', 'UTC')
+            .addTable(
+              TableDefinition(
+                name: messages.name,
+                description: messages.description,
+                labels: const {'en US': 'Messages'},
+                time: messages.time,
+                fields: messages.fields,
+              ),
+            ),
+        // An empty label of a field.
+        (s) => s
+            .addSlot('mail', 'UTC')
+            .addTable(
+              TableDefinition(
+                name: messages.name,
+                description: messages.description,
+                time: messages.time,
+                fields: [
+                  CommonFields.device.copyWith(labels: {'en': ' '}),
+                ],
+              ),
+            ),
       ];
       for (final define in cases) {
         ConnectorClient.reset();
@@ -974,7 +1301,7 @@ void main() {
             notes,
           ]),
         ).build();
-        await c.init();
+        expect(await c.init(), const InitResult(pending: null));
         expect(c.initialized, isTrue);
       },
     );
