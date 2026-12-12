@@ -1,6 +1,7 @@
 // `ConnectorClient` against a fake service, as connector-ts's connector-client.test.ts. The fake
-// refuses what today's service refuses (a draft with `base_version` or `aliases`: 501
-// `not_in_this_version`), lists tables with `kind` `base` and their source key, replays a write
+// refuses what today's service refuses (a draft with `aliases`: 501 `not_in_this_version`), takes a
+// draft on the slot's version that adds tables and fields (`draft_outdated` on another version),
+// lists tables with `kind` `base` and their source key, replays a write
 // sent again under its key (and refuses other content under it as `invalid_argument` /
 // `idempotency_key_reuse`). Writes by source key end as the real service's would for a row nobody
 // else touched (created the first time, unchanged when the same, updated when not), or as `byKey`
@@ -77,7 +78,7 @@ private struct Note: SlotRecord {
 
 private struct FakeTable {
     let table: String
-    let fields: [String]
+    var fields: [String]
     var externalKey: [String]? = nil
 }
 
@@ -93,12 +94,20 @@ private func mailState() -> SlotState {
     ])
 }
 
-/// A service holding at most the slot `mail`, as `state` says; a draft can only create it.
+/// A service holding at most the slot `mail`, as `state` says; a draft creates it, or, on its
+/// version, adds tables and fields to it.
 private final class FakeService: @unchecked Sendable {
     typealias Change = @Sendable (JSONValue) -> JSONValue
     private let lock = NSLock()
     private var slot: SlotState?
     private let draftOutcome: String
+    /// How a draft on the slot's version ends.
+    private let growOutcome: String
+    /// Before the first draft on the slot's version: another installation adds the same first, so
+    /// that draft is outdated.
+    private var raced: Bool
+    /// Refuses a draft with `labels`, as the service itself does: it keeps none.
+    private let refusesLabels: Bool
     private var statuses: [Int]
     /// How a write by this source key (its `external_key`) ends, other than by comparison.
     private let byKey: [JSONValue: String]
@@ -110,18 +119,46 @@ private final class FakeService: @unchecked Sendable {
     private(set) var http: FakeHTTP!
 
     init(
-        _ state: SlotState?, draftOutcome: String = "applied", statuses: [Int] = [],
+        _ state: SlotState?, draftOutcome: String = "applied", growOutcome: String = "applied",
+        raced: Bool = false, refusesLabels: Bool = false, statuses: [Int] = [],
         byKey: [JSONValue: String] = [:], changes: [String: Change] = [:]
     ) {
         slot = state
         self.draftOutcome = draftOutcome
+        self.growOutcome = growOutcome
+        self.raced = raced
+        self.refusesLabels = refusesLabels
         self.statuses = statuses
         self.byKey = byKey
         self.changes = changes
-        http = FakeHTTP { req in self.lock.withLock { self.answer(req) } }
+        http = FakeHTTP { req in self.respond(req) }
     }
 
+    /// The fake's answer to a request, for a fake HTTP that passes requests on to it.
+    func respond(_ req: Seen) -> Answer { lock.withLock { answer(req) } }
+
     func posts() -> [Seen] { http.posts() }
+
+    /// Changes the slot, as the user confirming a draft does.
+    func change(_ f: (inout SlotState?) -> Void) { lock.withLock { f(&slot) } }
+
+    /// The slot with the tables and fields `document` lists, a version later.
+    private func grow(_ current: SlotState, _ document: JSONValue) -> SlotState {
+        var next = current
+        for t in document["tables"]!.arrayValue! {
+            let name = t["name"]!.stringValue!
+            let fields = t["fields"]!.arrayValue!.map { $0["name"]!.stringValue! }
+            if let i = next.tables.firstIndex(where: { $0.table == name }) {
+                next.tables[i].fields = fields
+            } else {
+                next.tables.append(FakeTable(
+                    table: name, fields: fields,
+                    externalKey: t["external_key"]?.arrayValue?.map { $0.stringValue! }))
+            }
+        }
+        next.sv += 1
+        return next
+    }
 
     private func later(_ param: String) -> Answer {
         reply(501, #"{"error":{"code":"not_in_this_version","param":"\#(param)","message":"\#(param)"}}"#)
@@ -159,9 +196,46 @@ private final class FakeService: @unchecked Sendable {
             }
             return json(["level": "table", "tables": .array(listed)])
         }
+        if path == "/v1/slots/mail/schema", let current = slot {
+            let tables: [JSONValue] = current.tables.map { t in
+                var o: [String: JSONValue] = [
+                    "name": .string(t.table), "id": .string("t_\(t.table)"), "kind": "base",
+                    "fields": .array(t.fields.map { ["name": .string($0), "id": .string("f_\($0)"), "type": "text"] }),
+                ]
+                if let key = t.externalKey { o["external_key"] = .array(key.map(JSONValue.string)) }
+                return .object(o)
+            }
+            return json([
+                "level": "schema", "slot": "mail", "sv": .int(current.sv),
+                "document": [
+                    "slot": "mail", "base_version": .int(current.sv), "timezone": "Asia/Shanghai",
+                    "tables": .array(tables),
+                ],
+            ])
+        }
+        if path == "/v1/drafts", refusesLabels,
+            req.raw.map({ String(decoding: $0, as: UTF8.self).contains(#""labels""#) }) == true
+        {
+            return reply(400, #"{"error":{"code":"invalid_argument","reason":"malformed","param":"tables/0/labels","message":"unknown key"}}"#)
+        }
+        if path == "/v1/drafts", req.body!["document"]!["base_version"] != .null {
+            let document = req.body!["document"]!
+            guard var current = slot else { return reply(404, #"{"error":{"code":"not_found","message":"no slot"}}"#) }
+            if raced {
+                raced = false
+                current = grow(current, document)
+                slot = current
+            }
+            if document["base_version"] != .int(current.sv) {
+                return reply(409, #"{"error":{"code":"draft_outdated","reason":"base_version","current_sv":\#(current.sv),"message":"outdated"}}"#)
+            }
+            let target = current.sv + 1
+            if growOutcome == "applied" { slot = grow(current, document) }
+            let sv = growOutcome == "applied" ? #","sv":\#(target)"# : ""
+            return reply(200, #"{"draft":"dr_2","slot":"mail","slot_id":"sl_mail","target_sv":\#(target),"outcome":"\#(growOutcome)"\#(sv)}"#)
+        }
         if path == "/v1/drafts" {
             let document = req.body!["document"]!
-            if document["base_version"] != .null { return later("base_version") }
             let listed = document["tables"]!.arrayValue!
             for (i, t) in listed.enumerated() where t["aliases"] != nil {
                 return later("tables/\(i)/aliases")
@@ -376,28 +450,142 @@ private func notes(_ n: Int, _ prefix: String = "note") -> [any SlotRecord] {
     @Test func createsNothingWhenTheSlotHasEveryTableEvenWhenInitializeIsCalledAtOnceTwice() async throws {
         let service = FakeService(mailState())
         let sdk = try base(service).build()
-        async let a: Void = sdk.initialize()
-        async let b: Void = sdk.initialize()
+        async let a = sdk.initialize()
+        async let b = sdk.initialize()
         _ = try await (a, b)
         try await sdk.initialize()
         #expect(service.posts().isEmpty)
         #expect(service.http.seen.filter { $0.path == "/v1/slots/mail/tables?tables=messages%2Cnotes" }.count == 1)
     }
 
-    @Test func reportsAMissingTableOrFieldAndChangesNothing() async throws {
+    @Test func sendsEachTablesAndFieldsLabelsWithTheDraftTheCommonFieldsIncluded() async throws {
+        let service = FakeService(nil)
+        var labelled = messages
+        labelled.labels = ["en": "Messages", "zh-CN": "邮件"]
+        labelled.fields.append(CommonFields.sourceApp)
+        let sdk = try base(service, provider: MailProvider(tables: [labelled])).build()
+        try await sdk.initialize()
+        let drafts = service.posts()
+        #expect(drafts.count == 1)
+        let table = drafts[0].body?["document"]?["tables"]?.arrayValue?.first
+        #expect(table?["labels"] == ["en": "Messages", "zh-CN": "邮件"])
+        #expect(table?["fields"]?.arrayValue?.last == [
+            "name": "source_app",
+            "type": "text",
+            "description": "The app that wrote it",
+            "labels": ["en": "App", "zh-CN": "来源应用", "zh-TW": "來源應用程式"],
+        ])
+    }
+
+    @Test func sendsTheDraftAgainWithoutLabelsWhenTheServiceRefusesThem() async throws {
+        let service = FakeService(nil, refusesLabels: true)
+        var labelled = messages
+        labelled.labels = ["en": "Messages", "zh-CN": "邮件"]
+        labelled.fields.append(CommonFields.device)
+        let sdk = try base(service, provider: MailProvider(tables: [labelled, notes])).build()
+        #expect(try await sdk.initialize() == InitResult(pending: nil))
+        let drafts = service.posts()
+        // Refused once for the labels, then made without them.
+        #expect(drafts.count == 2)
+        let raw = String(decoding: drafts[1].raw ?? Data(), as: UTF8.self)
+        #expect(raw.contains(#""device""#))
+        #expect(!raw.contains(#""labels""#))
+        _ = try await sdk.write([Note(text: "hello")])
+    }
+
+    @Test func addsAMissingTableAndMissingOptionalFieldsInOneDraftOnTheSlotsVersion() async throws {
         let service = FakeService(SlotState(sv: 3, tables: [FakeTable(table: "messages", fields: ["message_id", "received_at"])]))
+        let sdk = try base(service).build()
+        #expect(try await sdk.initialize() == InitResult(pending: nil))
+        #expect(await sdk.initialized)
+        let drafts = service.posts()
+        #expect(drafts.count == 1)
+        // The slot's document as the service gave it, listing only what changes: the table it has
+        // with its fields and IDs as they are and the new one after them, and the new table.
+        #expect(drafts[0].body?["document"] == object("""
+            {"slot":"mail","base_version":3,"timezone":"Asia/Shanghai","tables":[
+              {"name":"messages","id":"t_messages","kind":"base","fields":[
+                {"name":"message_id","id":"f_message_id","type":"text"},
+                {"name":"received_at","id":"f_received_at","type":"text"},
+                {"name":"subject","type":"text","description":"The subject"}]},
+              {"name":"notes","kind":"base","description":"A note about the mailbox","time":{"type":"none"},
+               "fields":[{"name":"text","type":"text","description":"The note"}]}]}
+            """))
+        // Written to at the new version.
+        _ = try await sdk.write([Note(text: "hello"), MailMessage(id: "m1", subject: "Hi")])
+        #expect(service.posts().dropFirst().map { $0.body?["sv"] } == [4, 4])
+    }
+
+    @Test func reportsAMissingRequiredFieldAndChangesNothing() async throws {
+        let service = FakeService(SlotState(sv: 3, tables: [FakeTable(table: "messages", fields: ["message_id", "subject"])]))
         let sdk = try base(service).build()
         let error = await caught { try await sdk.initialize() }
         #expect(error?.code == "schema_mismatch")
         #expect(error?.details == [
-            "tables": [
-                ["table": "messages", "missingFields": ["subject"]],
-                ["table": "notes", "missing": true],
-            ],
+            "tables": [["table": "messages", "missingFields": ["received_at"], "required": true]],
         ])
         #expect(error?.message.contains("updateTable") == false)
         #expect(await sdk.initialized == false)
         #expect(service.posts().isEmpty)
+    }
+
+    @Test func draftsAgainOnTheSlotAsItIsWhenAnotherDraftChangedItFirstAndAddsNothingTwice() async throws {
+        let service = FakeService(
+            SlotState(sv: 3, tables: [FakeTable(table: "messages", fields: ["message_id", "received_at", "subject"])]),
+            raced: true)
+        let sdk = try base(service).build()
+        #expect(try await sdk.initialize() == InitResult(pending: nil))
+        // The first draft was outdated; read again, the slot had the table: nothing more sent.
+        #expect(service.posts().count == 1)
+        _ = try await sdk.write([Note(text: "hello")])
+        #expect(service.posts()[1].body?["sv"] == 4)
+    }
+
+    @Test func givesUpAfterDraftsOutdatedAgainAndAgain() async throws {
+        let service = FakeService(
+            SlotState(sv: 3, tables: [FakeTable(table: "messages", fields: ["message_id", "received_at", "subject"])]))
+        let outdated = FakeHTTP { req in
+            if req.method == "POST" && req.path == "/v1/drafts" {
+                return reply(409, #"{"error":{"code":"draft_outdated","reason":"base_version","message":"x"}}"#)
+            }
+            return service.respond(req)
+        }
+        let sdk = try base(service).setBaseUrl("https://\(outdated.host)").setSession(outdated.session).build()
+        let error = await caught { try await sdk.initialize() }
+        #expect(error?.code == "draft_outdated")
+        #expect(error?.status == 409)
+        #expect(outdated.posts().filter { $0.path == "/v1/drafts" }.count == 3)
+        #expect(await sdk.initialized == false)
+    }
+
+    @Test func whenAddingWaitsForTheUserWritesTheOtherTablesNotThoseAndDoesNotSendItAgain() async throws {
+        let service = FakeService(
+            SlotState(sv: 3, tables: [
+                FakeTable(table: "messages", fields: ["message_id", "received_at"]),
+                FakeTable(table: "notes", fields: ["text"]),
+            ]),
+            growOutcome: "pending")
+        let sdk = try base(service).build()
+        let waiting = PendingDraft(draft: "dr_2", tables: ["messages"])
+        #expect(try await sdk.initialize() == InitResult(pending: waiting))
+        #expect(await sdk.initialized)
+        #expect(await sdk.pending == waiting)
+        let error = await caught { _ = try await sdk.write([MailMessage(id: "m1", subject: "Hi")]) }
+        #expect(error?.code == "schema_pending")
+        #expect(error?.details == ["draft": "dr_2", "table": "messages"])
+        _ = try await sdk.write([Note(text: "hello")])
+        // Asked again: still waiting, and the draft is not sent again (it would replace the one the
+        // user is asked about).
+        #expect(try await sdk.initialize() == InitResult(pending: waiting))
+        #expect(service.posts().filter { $0.path == "/v1/drafts" }.count == 1)
+        // The user confirmed it.
+        service.change {
+            $0!.sv = 4
+            $0!.tables[0].fields.append("subject")
+        }
+        #expect(try await sdk.initialize() == InitResult(pending: nil))
+        #expect(await sdk.pending == nil)
+        _ = try await sdk.write([MailMessage(id: "m1", subject: "Hi")])
     }
 
     @Test func stopsWhenCreatingWaitsForTheUsersConfirmation() async throws {
@@ -427,6 +615,18 @@ private func notes(_ n: Int, _ prefix: String = "note") -> [any SlotRecord] {
             { try $0.addSlot("mail", timezone: "UTC").addSlot("other", timezone: "UTC") },
             { [renamed] in try $0.addSlot("mail", timezone: "UTC").addTable(messages).addTable(renamed) },
             { _ in SchemaBuilder() },
+            { _ in
+                var labelled = messages
+                labelled.labels = ["en US": "Messages"]
+                return try SchemaBuilder().addSlot("mail", timezone: "UTC").addTable(labelled)
+            },
+            { _ in
+                var empty = messages
+                var device = CommonFields.device
+                device.labels = ["en": " "]
+                empty.fields = [device]
+                return try SchemaBuilder().addSlot("mail", timezone: "UTC").addTable(empty)
+            },
         ]
         for define in cases {
             ConnectorClient.reset()
@@ -623,7 +823,7 @@ private func notes(_ n: Int, _ prefix: String = "note") -> [any SlotRecord] {
         var reordered = rides
         reordered.externalKey = ["ride_id", "origin"]
         let c = try base(FakeService(ridesState()), provider: MailProvider(tables: [reordered, notes])).build()
-        try await c.initialize()
+        #expect(try await c.initialize() == InitResult(pending: nil))
         #expect(await c.initialized)
     }
 

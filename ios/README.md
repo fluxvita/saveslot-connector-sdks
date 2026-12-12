@@ -41,7 +41,7 @@ let sdk = try ConnectorClient.builder()
     .setProvider(MyProvider())      // declares the slot and its tables
     .build()                        // once per process; ConnectorClient.with() reaches it anywhere
 
-try await sdk.initialize()          // creates the slot when it does not exist, checks it when it does
+try await sdk.initialize()          // creates the slot when it does not exist, checks it (and adds to it) when it does
 let result = try await sdk.write(records, key: runKey)   // records as inserts; the key makes a retry safe
 ```
 
@@ -49,7 +49,9 @@ let result = try await sdk.write(records, key: runKey)   // records as inserts; 
 
 | connector-ts | iOS |
 |---|---|
-| `init()` | `initialize()` (`init` is Swift's initializer) |
+| `init()` | `initialize()` (`init` is Swift's initializer), returning `InitResult` (`@discardableResult`) |
+| `commonFields.startAt` | `CommonFields.startAt` (a namespace of static fields) |
+| `{ ...commonFields.startAt, required: true }` | `var start = CommonFields.startAt; start.required = true` |
 | `ConnectorPlatform.Ios` | `ConnectorPlatform.ios` (an enum; `.rawValue` is `"ios"`) |
 | `SlotRecord` (a class) | `SlotRecord` (a protocol); `fields()` returns `[String: JSONValue]`, written with literals: `"text"`, `5`, `1.5`, `true`, `nil`, `[…]`, `[:]` |
 | `write(records, { key, task })` | `write(records, key: …, task: …)` |
@@ -59,6 +61,25 @@ let result = try await sdk.write(records, key: runKey)   // records as inserts; 
 | `User-Agent: saveslot-connector-ts/…` | `User-Agent: saveslot-connector-ios/…` |
 
 Records go out as JSON with object members sorted by name, so a write sent again under its key is the same request.
+
+### Names in people's languages
+
+`labels` say what a table or a field is called in people's languages, so a host can show "Weight" or "体重" rather than a field's name. Keys are BCP 47 language tags (`en`, `zh-CN`, `zh-Hant`), values 1–200 characters; `addTable` throws `invalid_schema` otherwise. Give at least `en`. Fields many sources share are ready in `CommonFields`, with their labels: `startAt` (`start_at`), `endAt` (`end_at`), `sourceApp` (`source_app`) and `device`.
+
+```swift
+TableDefinition(
+    name: "readings", description: "One reading", labels: ["en": "Readings", "zh-CN": "读数"],
+    time: .event(field: "start_at"),
+    fields: [CommonFields.startAt, CommonFields.sourceApp])
+```
+
+Labels are for connector-core, which keeps them with the layout. A slot's own schema has no labels: when the service refuses the key, `initialize()` sends the draft again without any labels.
+
+### A connector that grows
+
+A later version of a connector may declare more than the slot an earlier one made: new tables, and new optional fields of its tables. `initialize()` reads the slot's schema document and adds them in one draft on its version; when another installation changed the slot first (`draft_outdated`), it reads it again and drafts again, at most 3 times. A required field the slot lacks, or another source key, is `schema_mismatch`, before anything is sent.
+
+When the draft waits for the user (the service asks when a field is added to a table that has rows), `initialize()` still succeeds and returns `InitResult(pending:)` naming the draft and its tables (also `sdk.pending`). Those tables are not written to until it applies: `write` and `revoke` throw `schema_pending` for them, and the other tables are written as usual. Call `initialize()` again to find out: it reads the slot again without sending the draft again, and returns `pending: nil` once it applied.
 
 ### Writing by source key
 
