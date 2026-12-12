@@ -4,11 +4,12 @@ package com.fluxvita.saveslot.connector
 // the connector's manifest, its credential, the service's address and the developer's
 // `ConnectorProvider`. `build()` makes the one instance of the process; any file reaches it with
 // `ConnectorClient.with()`. It holds the internal `SaveslotClient` and does every saveslot
-// operation through it: at `init` it creates the slot the provider declares when it does not exist
-// and checks it when it does, `write` turns the developer's `SlotRecord`s into writes: inserts,
+// operation through it: at `init` it creates the slot the provider declares when it does not exist,
+// and checks it and adds the tables and optional fields it lacks when it does, `write` turns the developer's `SlotRecord`s into writes: inserts,
 // or writes by source key for a table that declares one, and `revoke` tells that the source deleted
 // records, by source key.
 
+import com.fluxvita.saveslot.connector.internal.DraftReceipt
 import com.fluxvita.saveslot.connector.internal.MAX_RETRIES
 import com.fluxvita.saveslot.connector.internal.NotJsonException
 import com.fluxvita.saveslot.connector.internal.RESERVED_HEADERS
@@ -17,8 +18,11 @@ import com.fluxvita.saveslot.connector.internal.TableInfo
 import com.fluxvita.saveslot.connector.internal.WriteOptions
 import com.fluxvita.saveslot.connector.internal.WriteReceipt
 import com.fluxvita.saveslot.connector.internal.checkHeaderText
+import com.fluxvita.saveslot.connector.internal.fieldDocument
 import com.fluxvita.saveslot.connector.internal.newSlotDocument
+import com.fluxvita.saveslot.connector.internal.tableDocument
 import com.fluxvita.saveslot.connector.internal.toJson
+import com.fluxvita.saveslot.connector.internal.withoutLabels
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -39,6 +43,46 @@ private val defaultSleep: suspend (Long) -> Unit = { delay(it) }
 /** The characters of a bearer token (RFC 6750 §2.1, `b64token`). */
 private val TOKEN = Regex("^[A-Za-z0-9\\-._~+/]+=*$")
 
+/** Drafts sent again when another one changed the slot first (`draft_outdated`), before giving up. */
+private const val DRAFT_ATTEMPTS = 3
+
+/** A draft adding to the slot that waits for the user's confirmation, and the tables it adds to. */
+data class PendingDraft(
+    /** The draft's ID. */
+    val draft: String,
+    /** The declared tables the draft adds, or adds fields to: not written to until it applies. */
+    val tables: List<String>,
+)
+
+/** What `init` found. */
+data class InitResult(
+    /**
+     * A draft `init` sent to add tables or optional fields, still waiting for the user's
+     * confirmation; null when none waits. Its tables are not written to until it applies: call
+     * `init()` again to find out.
+     */
+    val pending: PendingDraft?,
+)
+
+/** How a slot differs from what `defineSchema` declares. */
+internal class Difference(
+    /** The declared tables the slot has, as it has them. */
+    val infos: List<TableInfo>,
+    /** Declared tables the slot lacks. */
+    val missingTables: List<TableDefinition>,
+    /** Declared optional fields the slot's tables lack. */
+    val missingFields: List<MissingFields>,
+    /** What cannot be added: required fields the slot lacks, another source key. */
+    val problems: List<Map<String, Any?>>,
+)
+
+/** Declared optional fields one of the slot's tables lacks. */
+internal class MissingFields(
+    val declared: TableDefinition,
+    val info: TableInfo,
+    val fields: List<FieldDefinition>,
+)
+
 class ConnectorClient private constructor(
     /** The connector's manifest, as set on the builder. */
     val manifest: ConnectorManifest,
@@ -55,6 +99,11 @@ class ConnectorClient private constructor(
     /** Whether `init` has succeeded. */
     @Volatile
     var initialized: Boolean = false
+        private set
+
+    /** A draft adding to the slot, sent by this instance, that waits for the user's confirmation; or null. */
+    @Volatile
+    var pending: PendingDraft? = null
         private set
 
     companion object {
@@ -118,28 +167,40 @@ class ConnectorClient private constructor(
      * 2. reads the slot, which also checks that the service answers and accepts the credential;
      * 3. when the slot does not exist, creates it with all its tables in one schema draft (the
      *    credential needs `saveslot.schema` and must not be limited to other slots);
-     * 4. checks that every declared table is there with the declared fields and the declared source
+     * 4. when the slot exists and lacks declared tables, or declared optional fields of its tables,
+     *    adds them in one schema draft on the slot's current schema (`base_version`), listing only
+     *    the tables it adds or adds fields to, each as the slot has it with the new fields after its
+     *    own (the credential needs `saveslot.schema`). When another draft changed the slot first, it
+     *    reads the slot again and drafts again on that;
+     * 5. checks that every declared table is there with the declared fields and the declared source
      *    key (none when none is declared), and throws `schema_mismatch` when not, changing nothing.
      *    It compares names only, not field types or whether a field is required: a field of another
      *    type in an existing slot shows at `write`, as the service's refusal.
      *
-     * This version cannot change a slot that exists: the service refuses such a draft
-     * (`not_in_this_version`). A slot that lacks a declared table or field stays as it is; declare
-     * what it has, or write to a new slot.
+     * Only new tables and new optional fields are added. A declared field the slot lacks that is
+     * required, a source key other than the slot's, and every other difference are `schema_mismatch`,
+     * found before anything is sent: declare what the slot has, or write to a new slot.
      *
-     * A creation that waits for the user's confirmation throws `schema_pending`. Every other
-     * operation refuses with `not_initialized` until this has succeeded. Calling it again after it
-     * succeeded does nothing; after it failed, it starts again. Calls made at once run one after the
-     * other: the first does the work, the others find it done.
+     * A creation that waits for the user's confirmation throws `schema_pending`. A draft adding to
+     * the slot that waits for it (the service asks for it when a field is added to a table that has
+     * rows) does not: `init` returns it in `pending`, the tables it adds to are not written to
+     * (`write` and `revoke` throw `schema_pending`), and the other tables are written as usual.
+     * Calling `init` again reads the slot again, without sending the draft again, and clears
+     * `pending` once it applied.
+     *
+     * Every other operation refuses with `not_initialized` until this has succeeded. Calling it
+     * again after it succeeded, with nothing pending, does nothing; after it failed, it starts again.
+     * Calls made at once run one after the other: the first does the work, the others find it done.
      */
-    suspend fun init() {
-        if (initialized) return
+    suspend fun init(): InitResult {
+        if (initialized && pending == null) return InitResult(pending = null)
         initLock.withLock {
-            if (initialized) return
+            if (initialized && pending == null) return InitResult(pending = null)
             val schema = declare()
             createIfMissing(schema)
-            loadTables(schema)
+            loadTables(schema, growIfNeeded(schema))
             initialized = true
+            return InitResult(pending)
         }
     }
 
@@ -179,6 +240,7 @@ class ConnectorClient private constructor(
         val seenKeys = mutableMapOf<TableInfo, MutableMap<String, Int>>()
         for ((index, record) in records.withIndex()) {
             val name = record.table()
+            checkNotWaiting(name)
             val info =
                 tables[name.lowercase()]
                     ?: throw SaveslotException("unknown_table", "the connector did not declare a table $name")
@@ -277,6 +339,7 @@ class ConnectorClient private constructor(
         val byTable = LinkedHashMap<TableInfo, MutableList<JsonObject>>()
         for ((index, record) in records.withIndex()) {
             val name = record.table()
+            checkNotWaiting(name)
             val info =
                 tables[name.lowercase()]
                     ?: throw SaveslotException("unknown_table", "the connector did not declare a table $name")
@@ -342,7 +405,7 @@ class ConnectorClient private constructor(
 
     private suspend fun createIfMissing(schema: DeclaredSchema) {
         if (client.getSlot(schema.slot) != null) return
-        val receipt = client.submitDraft(newSlotDocument(schema), WriteOptions(task = manifest.id))
+        val receipt = submit(newSlotDocument(schema))
         if (receipt.outcome != "applied") {
             throw SaveslotException(
                 "schema_pending",
@@ -352,7 +415,73 @@ class ConnectorClient private constructor(
         }
     }
 
-    private suspend fun loadTables(schema: DeclaredSchema) {
+    /** A schema draft; without labels when the service refuses them. */
+    private suspend fun submit(document: JsonObject): DraftReceipt =
+        try {
+            client.submitDraft(document, WriteOptions(task = manifest.id))
+        } catch (e: SaveslotException) {
+            // The service itself keeps no labels (only connector-core does) and refuses the key: the
+            // draft is sent without them.
+            if (!refusesLabels(e)) throw e
+            client.submitDraft(withoutLabels(document), WriteOptions(task = manifest.id))
+        }
+
+    /**
+     * Adds the declared tables, and the declared optional fields of its tables, that the slot lacks,
+     * in one draft on its current schema. Anything else that differs is `schema_mismatch`, before
+     * anything is sent. Not sent again while a draft this instance sent waits for the user. The
+     * slot as last read, when no draft was applied since: what [loadTables] takes.
+     */
+    private suspend fun growIfNeeded(schema: DeclaredSchema): Difference? {
+        var attempt = 1
+        while (true) {
+            val diff = compare(schema)
+            if (diff.problems.isNotEmpty()) throw mismatch(schema.slot, diff.problems)
+            if (diff.missingTables.isEmpty() && diff.missingFields.isEmpty()) {
+                pending = null
+                return diff
+            }
+            if (pending != null) return diff
+            val document = client.getSchema(schema.slot).document
+            val tables = (document["tables"] as JsonArray).filterIsInstance<JsonObject>()
+            val listed = mutableListOf<JsonElement>()
+            for (missing in diff.missingFields) {
+                val table =
+                    tables.find { (it["name"] as? JsonPrimitive)?.takeIf { n -> n.isString }?.content?.lowercase() == missing.info.table.lowercase() }
+                val fields = table?.get("fields") as? JsonArray
+                if (table == null || fields == null) {
+                    throw SaveslotException("bad_reply", "the schema of the slot ${schema.slot} has no table ${missing.info.table}")
+                }
+                listed.add(JsonObject(table + ("fields" to JsonArray(fields + missing.fields.map(::fieldDocument)))))
+            }
+            for (t in diff.missingTables) listed.add(tableDocument(t))
+            val receipt =
+                try {
+                    submit(JsonObject(document + ("tables" to JsonArray(listed))))
+                } catch (e: SaveslotException) {
+                    // Another draft changed the slot since it was read (another installation of the
+                    // connector adding the same): read it again, and draft again on what it has now.
+                    if (attempt < DRAFT_ATTEMPTS && changedMeanwhile(e)) {
+                        attempt++
+                        continue
+                    }
+                    throw e
+                }
+            if (receipt.outcome == "applied") return null
+            pending =
+                PendingDraft(
+                    draft = receipt.draft,
+                    tables = diff.missingFields.map { it.declared.name } + diff.missingTables.map { it.name },
+                )
+            return diff
+        }
+    }
+
+    /**
+     * How the slot differs from what `defineSchema` declares: what can be added (declared tables it
+     * lacks, declared optional fields its tables lack) and what cannot (`problems`).
+     */
+    private suspend fun compare(schema: DeclaredSchema): Difference {
         val slot =
             client.getSlot(schema.slot)
                 ?: throw SaveslotException(
@@ -362,16 +491,23 @@ class ConnectorClient private constructor(
                 )
         val present = schema.tables.filter { t -> slot.tables.any { it.first.lowercase() == t.name.lowercase() } }
         val infos = client.getTables(schema.slot, present.map { it.name })
+        val missingTables = mutableListOf<TableDefinition>()
+        val missingFields = mutableListOf<MissingFields>()
         val problems = mutableListOf<Map<String, Any?>>()
         for (declared in schema.tables) {
             val info = infos.find { it.table.lowercase() == declared.name.lowercase() }
             if (info == null) {
-                problems.add(mapOf("table" to declared.name, "missing" to true))
+                missingTables.add(declared)
                 continue
             }
             val have = info.fields.map { it.lowercase() }.toSet()
-            val missingFields = declared.fields.map { it.name }.filter { it.lowercase() !in have }
-            if (missingFields.isNotEmpty()) problems.add(mapOf("table" to declared.name, "missingFields" to missingFields))
+            val missing = declared.fields.filter { it.name.lowercase() !in have }
+            val required = missing.filter { it.required == true }.map { it.name }
+            if (required.isNotEmpty()) {
+                problems.add(mapOf("table" to declared.name, "missingFields" to required, "required" to true))
+            }
+            val optional = missing.filter { it.required != true }
+            if (optional.isNotEmpty()) missingFields.add(MissingFields(declared, info, optional))
             if (!sameFields(declared.externalKey, info.externalKey)) {
                 problems.add(
                     mapOf(
@@ -381,25 +517,75 @@ class ConnectorClient private constructor(
                 )
             }
         }
-        if (problems.isNotEmpty()) {
-            throw SaveslotException(
-                "schema_mismatch",
-                "the slot ${schema.slot} lacks tables or fields defineSchema declares, or has another " +
-                    "source key; this version cannot change an existing slot: declare what the slot has, " +
-                    "or write to a new slot",
-                details = mapOf("tables" to problems),
-            )
+        return Difference(infos, missingTables, missingFields, problems)
+    }
+
+    /** Takes the slot's tables ([read], or read now), once nothing that cannot wait differs. */
+    private suspend fun loadTables(
+        schema: DeclaredSchema,
+        read: Difference?,
+    ) {
+        val diff = read ?: compare(schema)
+        val waiting = (pending?.tables ?: emptyList()).map { it.lowercase() }.toSet()
+        val problems = diff.problems.toMutableList()
+        for (t in diff.missingTables) {
+            if (t.name.lowercase() !in waiting) problems.add(mapOf("table" to t.name, "missing" to true))
         }
+        for (m in diff.missingFields) {
+            if (m.declared.name.lowercase() !in waiting) {
+                problems.add(mapOf("table" to m.declared.name, "missingFields" to m.fields.map { it.name }))
+            }
+        }
+        if (problems.isNotEmpty()) throw mismatch(schema.slot, problems)
         tables.clear()
-        for (info in infos) tables[info.table.lowercase()] = info
+        for (info in diff.infos) tables[info.table.lowercase()] = info
         keys.clear()
         for (declared in schema.tables) declared.externalKey?.let { keys[declared.name.lowercase()] = it }
+    }
+
+    /** `schema_pending` for a table a draft waiting for the user adds, or adds fields to. */
+    private fun checkNotWaiting(table: String) {
+        val pending = pending ?: return
+        if (pending.tables.none { it.lowercase() == table.lowercase() }) return
+        throw SaveslotException(
+            "schema_pending",
+            "the table $table is not written to until the draft adding to it is confirmed: call init() again to find out",
+            details = mapOf("draft" to pending.draft, "table" to table),
+        )
     }
 
     private fun ready() {
         if (!initialized) throw SaveslotException("not_initialized", "call init() first")
     }
 }
+
+/** `schema_mismatch`: what the slot lacks or has otherwise, that `init` does not add. */
+private fun mismatch(
+    slot: String,
+    problems: List<Map<String, Any?>>,
+) = SaveslotException(
+    "schema_mismatch",
+    "the slot $slot lacks tables or fields defineSchema declares that cannot be added (a required " +
+        "field), or has another source key: only new tables and new optional fields are added to an " +
+        "existing slot; declare what the slot has, or write to a new slot",
+    details = mapOf("tables" to problems),
+)
+
+/** A draft refused because the slot changed since it was read, or already has what it adds. */
+private fun changedMeanwhile(e: SaveslotException): Boolean =
+    e.code == "draft_outdated" || (e.code == "invalid_argument" && e.details?.get("reason") == "no_change")
+
+/** A refusal of a draft for its `labels`: a service that does not take the key. */
+private fun refusesLabels(e: SaveslotException): Boolean {
+    if (e.code != "invalid_argument") return false
+    // An unknown key, not a label refused for its value: a service that keeps labels and refuses one
+    // is told as it is, rather than all of them dropped.
+    if (e.details?.get("reason") != "malformed") return false
+    val param = e.details["param"]
+    return param is String && LABELS_PARAM.containsMatchIn(param)
+}
+
+private val LABELS_PARAM = Regex("(^|/)labels$")
 
 /** An insert of one record's fields into `slot.table`. */
 private fun insert(

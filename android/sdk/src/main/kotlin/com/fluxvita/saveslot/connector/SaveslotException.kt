@@ -12,8 +12,10 @@ class SaveslotException(
      * - `key_reused`: a `write` under a `key` already used with other records (other records, or
      *   the same in another order); [written] says what this call had applied before it;
      * - `invalid_schema`: `defineSchema` declared something unusable;
-     * - `schema_mismatch`: the slot lacks a declared table or field;
-     * - `schema_pending`: creating the slot waits for the user's confirmation;
+     * - `schema_mismatch`: the slot lacks a declared required field (which `init` does not add), or
+     *   a table's source key is not the declared one;
+     * - `schema_pending`: creating the slot waits for the user's confirmation; or a write to a table
+     *   a draft adding to it waits for;
      * - `not_built`: [ConnectorClient.with] before `build()`; `already_built`: `build()` a second
      *   time;
      * - `not_initialized`: `init` has not succeeded;

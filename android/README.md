@@ -39,7 +39,7 @@ val sdk = ConnectorClient.builder()
     .setProvider(MyProvider())      // declares the slot and its tables
     .build()                        // once per process; ConnectorClient.with() reaches it anywhere
 
-sdk.init()                          // suspend: creates the slot when it does not exist, checks it when it does
+sdk.init()                          // suspend: creates the slot when it does not exist, checks it (and adds to it) when it does
 val result = sdk.write(records, key = runKey)   // suspend: records as inserts; the key makes a retry safe
 ```
 
@@ -48,12 +48,27 @@ val result = sdk.write(records, key = runKey)   // suspend: records as inserts; 
 | connector-ts | Android |
 |---|---|
 | `ConnectorPlatform.Android` | `ConnectorPlatform.ANDROID` (an enum; `.value` is `"android"`) |
+| `init()` resolves with `{ pending }` | `suspend fun init(): InitResult`; `InitResult.pending` is a `PendingDraft?` |
+| `commonFields.startAt` | `CommonFields.startAt` (an object) |
+| `{ ...commonFields.startAt, required: true }` | `CommonFields.startAt.copy(required = true)` |
 | `SlotRecord.fields()` returns an object | returns `Map<String, Any?>`: text, numbers, booleans, null, lists, maps |
 | `write(records, { key, task })` | `write(records, key = …, task = …)` |
 | `revoke(records, { key, task })` | `revoke(records, key = …, task = …)` |
 | `SaveslotError` | `SaveslotException` |
 | `setFetch(fetch)` | `setHttpClient(OkHttpClient)` |
 | `User-Agent: saveslot-connector-ts/…` | `User-Agent: saveslot-connector-android/…` |
+
+### Names in people's languages
+
+`labels` on a `TableDefinition` or a `FieldDefinition` say what it is called in people's languages, by BCP 47 language tag: `labels = mapOf("en" to "Weight", "zh-CN" to "体重")`, so a host can show them rather than a field's name. Values are 1–200 characters; `addTable` throws `invalid_schema` for a key that is not a language tag or a label out of that range. Give at least `en`. Fields many sources share are ready in `CommonFields`, with their labels: `startAt` (`start_at`), `endAt` (`end_at`), `sourceApp` (`source_app`) and `device` (`device`); use one as it is, or changed with `copy`.
+
+Labels are for connector-core, which keeps them with the layout and gives them to the host. A slot's own schema has no labels: when the SDK talks to the service itself, the service refuses the key, and `init` sends the draft again without any labels.
+
+### A connector that grows
+
+A later version of a connector may declare more than the slot an earlier one made: new tables, and new optional fields of its tables. `init` reads the slot's schema document (`GET /v1/slots/{slot}/schema`) and sends one draft on that version (`base_version`) that lists only the tables it adds or adds fields to; when another installation changed the slot first (`draft_outdated`), it reads it again and drafts again, at most 3 times. A required field the slot lacks, or another source key, is still `schema_mismatch`, before anything is sent.
+
+When the draft waits for the user (the service asks for it when a field is added to a table that has rows), `init` still succeeds: `InitResult.pending` (also `sdk.pending`) names the draft and the tables it adds to. `write` and `revoke` throw `schema_pending` for those tables, and the other tables are written as usual. Call `init()` again to find out: it reads the slot again without sending the draft again, and gives `pending = null` once it applied.
 
 ### Writing by source key
 
