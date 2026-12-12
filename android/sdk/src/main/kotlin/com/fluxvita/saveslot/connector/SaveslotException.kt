@@ -33,4 +33,11 @@ class SaveslotException(
      */
     val written: WriteResult? = null,
     cause: Throwable? = null,
+    /**
+     * On a refusal of a `write` or `revoke` part by the service that names ops of that part (by
+     * `param`, a detail, or `ops`): the indexes, in the records given to the call, of the records
+     * those ops were made from, in ascending order. [details] keeps the service's indexes, which
+     * count within the part.
+     */
+    val records: List<Int>? = null,
 ) : RuntimeException(message, cause)

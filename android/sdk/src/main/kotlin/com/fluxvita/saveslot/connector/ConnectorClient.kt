@@ -236,6 +236,8 @@ class ConnectorClient private constructor(
     ): WriteResult {
         ready()
         val byTable = LinkedHashMap<TableInfo, MutableList<JsonObject>>()
+        // Per table: the index in `records` of the record each op is made from.
+        val indexes = mutableMapOf<TableInfo, MutableList<Int>>()
         // Per keyed table: each source key seen in this call, and the record that had it first.
         val seenKeys = mutableMapOf<TableInfo, MutableMap<String, Int>>()
         for ((index, record) in records.withIndex()) {
@@ -259,6 +261,7 @@ class ConnectorClient private constructor(
                 seen[id] = index
             }
             byTable.getOrPut(info) { mutableListOf() }.add(fields)
+            indexes.getOrPut(info) { mutableListOf() }.add(index)
         }
         val writeTask = task ?: manifest.id
         checkHeaderText("X-Task-Id", writeTask)
@@ -266,6 +269,8 @@ class ConnectorClient private constructor(
         data class Part(
             val info: TableInfo,
             val ops: List<JsonElement>,
+            /** The index in `records` of the record each op was made from. */
+            val indexes: List<Int>,
             val key: String?,
         )
         val parts = mutableListOf<Part>()
@@ -273,10 +278,11 @@ class ConnectorClient private constructor(
             val table = "${info.slot}.${info.table}"
             val tableKey = keys[info.table.lowercase()]
             val ops = fields.map { if (tableKey == null) insert(table, it) else keyedUpdate(table, tableKey, it) }
+            val from = indexes.getValue(info).chunked(RECORDS_PER_WRITE)
             for ((n, chunk) in ops.chunked(RECORDS_PER_WRITE).withIndex()) {
                 val partKey = key?.let { "$it.${info.table}.$n" }
                 partKey?.let { checkHeaderText("Idempotency-Key", it) }
-                parts.add(Part(info, chunk, partKey))
+                parts.add(Part(info, chunk, from[n], partKey))
             }
         }
         var result = WriteResult(records = records.size)
@@ -291,7 +297,7 @@ class ConnectorClient private constructor(
                         WriteOptions(idempotencyKey = part.key, task = writeTask),
                     )
                 } catch (e: SaveslotException) {
-                    throw partError(e, result, n, parts.size)
+                    throw partError(e, result, n, parts.size, part.indexes)
                 }
             result =
                 when {
@@ -337,6 +343,8 @@ class ConnectorClient private constructor(
     ): RevokeResult {
         ready()
         val byTable = LinkedHashMap<TableInfo, MutableList<JsonObject>>()
+        // Per table: the index in `records` of the record each op is made from.
+        val indexes = mutableMapOf<TableInfo, MutableList<Int>>()
         for ((index, record) in records.withIndex()) {
             val name = record.table()
             checkNotWaiting(name)
@@ -352,6 +360,7 @@ class ConnectorClient private constructor(
                     )
             val fields = fieldsJson(record.fields().filterKeys { it in tableKey }, name, index)
             keyOf(fields, tableKey, name, index)
+            indexes.getOrPut(info) { mutableListOf() }.add(index)
             byTable.getOrPut(info) { mutableListOf() }.add(
                 buildJsonObject {
                     put("intent", "revoke")
@@ -366,14 +375,17 @@ class ConnectorClient private constructor(
         data class Part(
             val info: TableInfo,
             val ops: List<JsonElement>,
+            /** The index in `records` of the record each op was made from. */
+            val indexes: List<Int>,
             val key: String?,
         )
         val parts = mutableListOf<Part>()
         for ((info, ops) in byTable) {
+            val from = indexes.getValue(info).chunked(RECORDS_PER_WRITE)
             for ((n, chunk) in ops.chunked(RECORDS_PER_WRITE).withIndex()) {
                 val partKey = key?.let { "$it.revoke.${info.table}.$n" }
                 partKey?.let { checkHeaderText("Idempotency-Key", it) }
-                parts.add(Part(info, chunk, partKey))
+                parts.add(Part(info, chunk, from[n], partKey))
             }
         }
         var result = RevokeResult(records = records.size)
@@ -388,7 +400,7 @@ class ConnectorClient private constructor(
                         WriteOptions(idempotencyKey = part.key, task = revokeTask),
                     )
                 } catch (e: SaveslotException) {
-                    throw partError(e, WriteResult(records = records.size), n, parts.size)
+                    throw partError(e, WriteResult(records = records.size), n, parts.size, part.indexes)
                 }
             result =
                 if (receipt.replayed) {
@@ -706,15 +718,53 @@ private fun fieldsJson(
     }
 
 /**
- * An error from part [n] of a write, with what the call had applied before it. A part the service
- * refused because its key was used with other records is `key_reused`.
+ * The ops a refusal from the service names, by their index in the write (`ops/<i>` in `param` or in
+ * a detail's `path`, a detail's `op`, the `ops` of `duplicate_external_key`).
+ */
+private fun namedOps(error: Map<String, Any?>?): List<Int> {
+    if (error == null) return emptyList()
+    val found = mutableListOf<Int>()
+    fun fromPath(p: Any?) {
+        val m = (p as? String)?.let { OP_PATH.find(it) } ?: return
+        m.groupValues[1].toIntOrNull()?.let { found.add(it) }
+    }
+    fun fromIndex(i: Any?) {
+        // As `Number.isSafeInteger`: a whole number, 2.0 included.
+        val n =
+            when (i) {
+                is Long -> i
+                is Int -> i.toLong()
+                is Double -> if (i == Math.rint(i) && !i.isInfinite()) i.toLong() else null
+                else -> null
+            }
+        if (n != null && n >= 0 && n <= Int.MAX_VALUE) found.add(n.toInt())
+    }
+    fromPath(error["param"])
+    (error["ops"] as? List<*>)?.forEach { fromIndex(it) }
+    (error["details"] as? List<*>)?.forEach { d ->
+        val detail = d as? Map<*, *> ?: return@forEach
+        fromIndex(detail["op"])
+        fromPath(detail["path"])
+    }
+    return found
+}
+
+private val OP_PATH = Regex("^ops/(\\d+)(?:/|$)")
+
+/**
+ * An error from part [n] of a write, with what the call had applied before it, and the records (by
+ * their index in the call, from [indexes]) whose ops the refusal names. A part the service refused
+ * because its key was used with other records is `key_reused`.
  */
 private fun partError(
     e: SaveslotException,
     written: WriteResult,
     n: Int,
     total: Int,
+    indexes: List<Int>,
 ): SaveslotException {
+    val records = namedOps(e.details).filter { it < indexes.size }.map { indexes[it] }.toSortedSet().toList()
+    val named = records.ifEmpty { null }
     if (e.code == "invalid_argument" && e.details?.get("reason") == "idempotency_key_reuse") {
         return SaveslotException(
             "key_reused",
@@ -725,9 +775,16 @@ private fun partError(
             details = e.details,
             written = written,
             cause = e,
+            records = named,
         )
     }
-    return SaveslotException(e.code, e.message ?: e.code, e.status, e.details, written, e.cause ?: e)
+    val which =
+        if (records.isEmpty()) {
+            ""
+        } else {
+            " (write ${n + 1} of $total; record${if (records.size == 1) "" else "s"} ${records.joinToString(", ")})"
+        }
+    return SaveslotException(e.code, "${e.message ?: e.code}$which", e.status, e.details, written, e.cause ?: e, named)
 }
 
 /** Sets up a [ConnectorClient]. Each setter returns the builder, so calls can be chained. */

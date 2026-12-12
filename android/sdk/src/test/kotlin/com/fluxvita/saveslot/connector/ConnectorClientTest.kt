@@ -143,6 +143,10 @@ private class FakeService(
     private val outdated: Boolean = false,
     /** A draft with `labels` is refused as the service itself refuses the key. */
     private val refuseLabels: Boolean = false,
+    /** A field value the fake refuses as `validation_failed`, naming the op that has it. */
+    private val invalid: JsonElement? = null,
+    /** A revoke refused as `malformed`, naming the op at this index of its write. */
+    private val refuseRevokeOp: Int? = null,
     statuses: List<Int> = emptyList(),
     /** How a write by this source key (its `external_key`) ends, other than by comparison. */
     private val byKey: Map<JsonElement, String> = emptyMap(),
@@ -301,7 +305,21 @@ private class FakeService(
                 )
             }
             if (done != null) return reply(200, done.second.dropLast(1) + ""","replayed":true}""")
-            val keyed = req.body!!.jsonObject["ops"]!!.jsonArray.map { it.jsonObject }.filter { "external_key" in it }
+            val sent = req.body!!.jsonObject["ops"]!!.jsonArray.map { it.jsonObject }
+            if (refuseRevokeOp != null && refuseRevokeOp < sent.size && sent[refuseRevokeOp]["intent"] == JsonPrimitive("revoke")) {
+                return reply(
+                    400,
+                    """{"error":{"code":"invalid_argument","reason":"malformed","param":"ops/$refuseRevokeOp/external_key","message":"malformed"}}""",
+                )
+            }
+            for ((i, op) in sent.withIndex()) {
+                val field = (op["set"] as? JsonObject)?.entries?.find { invalid != null && it.value == invalid }?.key ?: continue
+                return reply(
+                    422,
+                    """{"error":{"code":"validation_failed","message":"a value is not valid","details":[{"op":$i,"table":${op["table"]},"field":"$field","code":"type_mismatch"}]}}""",
+                )
+            }
+            val keyed = sent.filter { "external_key" in it }
             val summary = linkedMapOf("created" to 0, "updated" to 0, "unchanged" to 0, "pending" to 0, "skipped" to 0)
             if (keyed.any { it["intent"] == JsonPrimitive("revoke") }) summary["revoked"] = 0
             val outcomes =
@@ -956,6 +974,29 @@ class ConnectorClientTest {
     }
 
     @Test
+    fun `names the caller's record when the service refuses an op of a later part`() {
+        val service = FakeService(ridesState(), invalid = JsonPrimitive(-1))
+        val sdk = base(service, MailProvider(listOf(RIDES, NOTES))).build()
+        runBlocking { sdk.init() }
+        // Notes between the rides: a ride's index in the call is not its index in its part.
+        val records = mutableListOf<SlotRecord>()
+        for (i in 0 until 150) records.addAll(listOf(Ride("r-$i", i), Note("note $i")))
+        // Ride 130 is op 30 of the second part of rides, and record 260 of the call.
+        records[260] = Ride("r-130", -1)
+        val error = caught { sdk.write(records) }
+        assertEquals("validation_failed", error?.code)
+        assertEquals(422, error?.status)
+        assertEquals(listOf(260), error?.records)
+        assertEquals(
+            listOf(mapOf("op" to 30L, "table" to "mail.rides", "field" to "fare", "code" to "type_mismatch")),
+            error?.details?.get("details"),
+        )
+        assertEquals(WriteResult(records = 300, created = 100), error?.written)
+        assertTrue(error?.message.orEmpty().contains("write 2 of 4; record 260"))
+        assertEquals(2, service.posts().size)
+    }
+
+    @Test
     fun `refuses at init a slot whose table has another key, or a key when none is declared`() {
         val other = ridesState().let { s -> s.copy(tables = listOf(s.tables[0].copy(externalKey = listOf("ride_id")), s.tables[1])) }
         val a = caught { base(FakeService(other), MailProvider(listOf(RIDES, NOTES))).build().init() }
@@ -1125,6 +1166,19 @@ class ConnectorClientTest {
         assertEquals("invalid_argument", nulled?.code)
         assertEquals(mapOf("table" to "rides", "record" to 0, "field" to "origin"), nulled?.details)
         assertEquals(0, service.posts().size)
+    }
+
+    @Test
+    fun `revoke names the caller's record when the service refuses an op of a later part`() {
+        val service = FakeService(ridesState(), refuseRevokeOp = 10)
+        val sdk = base(service, MailProvider(listOf(RIDES, NOTES))).build()
+        runBlocking { sdk.init() }
+        val error = caught { sdk.revoke((0 until 150).map { Ride("r-$it", 0) }) }
+        // Part 1 has records 0–99: its op 10 is record 10, refused at once.
+        assertEquals("invalid_argument", error?.code)
+        assertEquals(listOf(10), error?.records)
+        assertEquals(WriteResult(records = 150), error?.written)
+        assertTrue(error?.message.orEmpty().endsWith("(write 1 of 2; record 10)"))
     }
 
     @Test
