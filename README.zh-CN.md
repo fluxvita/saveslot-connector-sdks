@@ -210,7 +210,8 @@ saveslot-connector-sdks/
 |---|---|---|---|
 | `ConnectorClient.builder()…build()` | 同名 Builder | 同名 Builder | 同名 Builder |
 | `ConnectorClient.with()` / `reset()` | 同名伴生对象方法 | 同名静态方法 | `ConnectorClient.instance`（`with` 是 Dart 保留字）/ `reset()` |
-| `await sdk.init()` | `suspend fun init()` | `func initialize() async throws` | `Future<void> init()` |
+| `await sdk.init()`（结果是 `{ pending }`） | `suspend fun init(): InitResult` | `func initialize() async throws -> InitResult` | `Future<InitResult> init()` |
+| `commonFields` | `object CommonFields` | `enum CommonFields`（静态字段） | `abstract final class CommonFields`（静态常量） |
 | `await sdk.write(records, { key, task })` | `suspend fun write(records, key, task): WriteResult` | `func write(_:key:task:) async throws -> WriteResult` | `Future<WriteResult> write(records, key: …, task: …)` |
 | `ConnectorProvider.defineSchema` | `interface ConnectorProvider` | `protocol ConnectorProvider` | `abstract interface class ConnectorProvider` |
 | `SlotRecord`（`table()` / `fields()`） | `abstract class SlotRecord` | `protocol SlotRecord` | `abstract class SlotRecord` |
@@ -222,7 +223,8 @@ React Native 没有单独一列：React Native 应用直接调用 connector-ts�
 行为必须一致的部分（以 connector-ts 为准，将写进 `docs/zh-CN/spec/` 与 `fixtures/`；在那之前，靠移植到各端 SDK 的 connector-ts 测试用例保证）：
 
 - `build()` 的配置校验与 `invalid_config` 的 `details.field`；单例语义（`already_built` / `not_built`）。
-- `init()` 的四步：调用 `defineSchema` → 读 slot → 不存在则一次建好 → 比对表和字段，缺了就 `schema_mismatch`。
+- `init()` 的几步：调用 `defineSchema` → 读 slot → 不存在则一次建好 → 用一份基于 slot 当前 schema 版本的草稿补上它缺的、声明了的表和可选字段（遇到 `draft_outdated` 或 `no_change` 重新起草，最多 3 次）→ 比对表和字段，缺必填字段或来源键不同就 `schema_mismatch`。草稿要等用户确认时给出 `pending`，`write` / `revoke` 写它的表时以 `schema_pending` 拒绝。
+- 表和字段上的 `labels`（BCP 47 语言标签，1–200 个字符，否则 `invalid_schema`），随草稿发送；服务拒绝这个键时去掉它们再发一次。
 - `write()` 按表分组、每批最多 100 条、幂等键 `<key>.<table>.<n>`（≤256 字符）、发送前先校验全部记录。
 - 重试：无应答、429、503 重试，默认 4 次、上限 10 次；跟随 `Retry-After`，最长等 60 秒。
 - 请求头：`Authorization`、`User-Agent`（各端为 `saveslot-connector-android/<版本>` 这类）、`X-Task-Id`、`Idempotency-Key`，UTF-8 发送。

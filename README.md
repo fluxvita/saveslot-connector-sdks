@@ -210,7 +210,8 @@ Each SDK is an **item-by-item translation** of connector-ts: the public API, beh
 |---|---|---|---|
 | `ConnectorClient.builder()…build()` | A builder of the same name | A builder of the same name | A builder of the same name |
 | `ConnectorClient.with()` / `reset()` | Companion object methods of the same names | Static methods of the same names | `ConnectorClient.instance` (`with` is reserved in Dart) / `reset()` |
-| `await sdk.init()` | `suspend fun init()` | `func initialize() async throws` | `Future<void> init()` |
+| `await sdk.init()` (resolves with `{ pending }`) | `suspend fun init(): InitResult` | `func initialize() async throws -> InitResult` | `Future<InitResult> init()` |
+| `commonFields` | `object CommonFields` | `enum CommonFields` (static fields) | `abstract final class CommonFields` (static constants) |
 | `await sdk.write(records, { key, task })` | `suspend fun write(records, key, task): WriteResult` | `func write(_:key:task:) async throws -> WriteResult` | `Future<WriteResult> write(records, key: …, task: …)` |
 | `ConnectorProvider.defineSchema` | `interface ConnectorProvider` | `protocol ConnectorProvider` | `abstract interface class ConnectorProvider` |
 | `SlotRecord` (`table()` / `fields()`) | `abstract class SlotRecord` | `protocol SlotRecord` | `abstract class SlotRecord` |
@@ -222,7 +223,8 @@ React Native has no column: a React Native app calls connector-ts itself.
 What must behave the same (connector-ts is the reference; to be written into `docs/zh-CN/spec/` and `fixtures/`, and until then held by connector-ts's test cases, ported to each SDK):
 
 - The validation in `build()` and `details.field` of `invalid_config`; the single-instance semantics (`already_built` / `not_built`).
-- The four steps of `init()`: call `defineSchema` → read the slot → create it in one go if it does not exist → compare tables and fields, `schema_mismatch` if any is missing.
+- The steps of `init()`: call `defineSchema` → read the slot → create it in one go if it does not exist → add the declared tables and optional fields it lacks in one draft on its schema version (drafting again on `draft_outdated` or `no_change`, at most 3 times) → compare tables and fields, `schema_mismatch` for a missing required field or another source key. A draft that waits for the user gives `pending`, and `write` / `revoke` refuse its tables with `schema_pending`.
+- `labels` on tables and fields (BCP 47 language tags, 1–200 characters, `invalid_schema` otherwise), sent with the draft and sent again without them when the service refuses the key.
 - `write()` groups records by table, at most 100 to a write, with the idempotency key `<key>.<table>.<n>` (at most 256 characters), and checks every record before sending anything.
 - Retries: after no answer, 429 or 503; 4 by default, 10 at most; `Retry-After` followed up to 60 seconds.
 - Request headers: `Authorization`, `User-Agent` (`saveslot-connector-android/<version>` and so on), `X-Task-Id`, `Idempotency-Key`, sent as UTF-8.
