@@ -33,6 +33,12 @@ class SaveslotException implements Exception {
   /// error. Writes it counts are applied, and stay applied.
   final WriteResult? written;
 
+  /// On a refusal of a write or revoke part by the service that names ops of that part (by
+  /// `param`, a detail, or `ops`): the indexes, in the records given to the call, of the records
+  /// those ops were made from, in ascending order. [details] keeps the service's indexes, which
+  /// count within the part.
+  final List<int>? records;
+
   /// What caused it, when it was not the service's answer.
   final Object? cause;
 
@@ -42,6 +48,7 @@ class SaveslotException implements Exception {
     this.status,
     this.details,
     this.written,
+    this.records,
     this.cause,
   });
 

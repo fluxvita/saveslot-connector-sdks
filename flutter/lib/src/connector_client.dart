@@ -218,6 +218,8 @@ class ConnectorClient {
   Future<WriteResult> write(List<SlotRecord> records, {String? key, String? task}) async {
     _ready();
     final byTable = <TableInfo, List<Map<String, Object?>>>{};
+    // Per table: the index in the call of the record each op is made from.
+    final indexes = <TableInfo, List<int>>{};
     // Per keyed table: each source key seen in this call, and the record that had it first.
     final seenKeys = <TableInfo, Map<String, int>>{};
     for (final (index, record) in records.indexed) {
@@ -247,11 +249,12 @@ class ConnectorClient {
         seen[id] = index;
       }
       (byTable[info] ??= []).add(fields);
+      (indexes[info] ??= []).add(index);
     }
     final writeTask = task ?? manifest.id;
     checkHeaderText('X-Task-Id', writeTask);
     // Every part and its key first, every key checked, so nothing is sent when one is unusable.
-    final parts = <(TableInfo, List<Object?>, String?)>[];
+    final parts = <(TableInfo, List<Object?>, String?, List<int>)>[];
     for (final MapEntry(key: info, value: fields) in byTable.entries) {
       final table = '${info.slot}.${info.table}';
       final tableKey = _keys[info.table.toLowerCase()];
@@ -265,7 +268,7 @@ class ConnectorClient {
         final partKey = key == null ? null : '$key.${info.table}.$n';
         if (partKey != null) checkHeaderText('Idempotency-Key', partKey);
         final end = from + recordsPerWrite < ops.length ? from + recordsPerWrite : ops.length;
-        parts.add((info, ops.sublist(from, end), partKey));
+        parts.add((info, ops.sublist(from, end), partKey, indexes[info]!.sublist(from, end)));
       }
     }
     var created = 0, updated = 0, unchanged = 0, awaiting = 0, skipped = 0;
@@ -281,7 +284,7 @@ class ConnectorClient {
       replayed: replayed,
       pending: pending,
     );
-    for (final (n, (info, ops, partKey)) in parts.indexed) {
+    for (final (n, (info, ops, partKey, opIndexes)) in parts.indexed) {
       WriteReceipt receipt;
       try {
         receipt = await _client.write(
@@ -290,7 +293,7 @@ class ConnectorClient {
           task: writeTask,
         );
       } on SaveslotException catch (e) {
-        throw _partError(e, result(), n, parts.length);
+        throw _partError(e, result(), n, parts.length, opIndexes);
       }
       if (receipt.replayed) {
         replayed += ops.length;
@@ -326,6 +329,8 @@ class ConnectorClient {
   Future<RevokeResult> revoke(List<SlotRecord> records, {String? key, String? task}) async {
     _ready();
     final byTable = <TableInfo, List<Map<String, Object?>>>{};
+    // Per table: the index in the call of the record each op is made from.
+    final indexes = <TableInfo, List<int>>{};
     for (final (index, record) in records.indexed) {
       final name = record.table();
       _checkNotWaiting(name);
@@ -355,21 +360,22 @@ class ConnectorClient {
         'table': '${info.slot}.${info.table}',
         'external_key': {for (final f in tableKey) f: fields[f]},
       });
+      (indexes[info] ??= []).add(index);
     }
     final revokeTask = task ?? manifest.id;
     checkHeaderText('X-Task-Id', revokeTask);
     // Every part and its key first, every key checked, so nothing is sent when one is unusable.
-    final parts = <(TableInfo, List<Object?>, String?)>[];
+    final parts = <(TableInfo, List<Object?>, String?, List<int>)>[];
     for (final MapEntry(key: info, value: ops) in byTable.entries) {
       for (var from = 0, n = 0; from < ops.length; from += recordsPerWrite, n++) {
         final partKey = key == null ? null : '$key.revoke.${info.table}.$n';
         if (partKey != null) checkHeaderText('Idempotency-Key', partKey);
         final end = from + recordsPerWrite < ops.length ? from + recordsPerWrite : ops.length;
-        parts.add((info, ops.sublist(from, end), partKey));
+        parts.add((info, ops.sublist(from, end), partKey, indexes[info]!.sublist(from, end)));
       }
     }
     var revoked = 0, absent = 0, replayed = 0;
-    for (final (n, (info, ops, partKey)) in parts.indexed) {
+    for (final (n, (info, ops, partKey, opIndexes)) in parts.indexed) {
       WriteReceipt receipt;
       try {
         receipt = await _client.write(
@@ -378,7 +384,7 @@ class ConnectorClient {
           task: revokeTask,
         );
       } on SaveslotException catch (e) {
-        throw _partError(e, WriteResult(records: records.length), n, parts.length);
+        throw _partError(e, WriteResult(records: records.length), n, parts.length, opIndexes);
       }
       if (receipt.replayed) {
         replayed += ops.length;
@@ -737,9 +743,51 @@ Object? _json(Object? value, Set<Object> open) {
   }
 }
 
-/// An error from part [n] of a write, with what the call had applied before it. A part the
-/// service refused because its key was used with other records is `key_reused`.
-SaveslotException _partError(SaveslotException e, WriteResult written, int n, int total) {
+/// The ops a refusal from the service names, by their index in the write (`ops/<i>` in `param`
+/// or in a detail's `path`, a detail's `op`, the `ops` of `duplicate_external_key`).
+List<int> _namedOps(Map<String, Object?>? error) {
+  if (error == null) return const [];
+  final found = <int>[];
+  final path = RegExp(r'^ops/(\d+)(?:/|$)');
+  void fromPath(Object? p) {
+    final m = p is String ? path.firstMatch(p) : null;
+    final i = m == null ? null : int.tryParse(m.group(1)!);
+    if (i != null) found.add(i);
+  }
+
+  void fromIndex(Object? i) {
+    // As JavaScript's Number.isSafeInteger: 2.0 is the whole number 2.
+    if (i is num && i.isFinite && i == i.truncateToDouble() && i.abs() <= _maxSafeInteger) {
+      found.add(i.toInt());
+    }
+  }
+
+  fromPath(error['param']);
+  if (error['ops'] case final List<Object?> ops) ops.forEach(fromIndex);
+  if (error['details'] case final List<Object?> details) {
+    for (final d in details) {
+      if (d is! Map<String, Object?>) continue;
+      fromIndex(d['op']);
+      fromPath(d['path']);
+    }
+  }
+  return found;
+}
+
+/// An error from part [n] of a write, with what the call had applied before it, and the records
+/// (by their index in the call, from [indexes]) whose ops the refusal names. A part the service
+/// refused because its key was used with other records is `key_reused`.
+SaveslotException _partError(
+  SaveslotException e,
+  WriteResult written,
+  int n,
+  int total,
+  List<int> indexes,
+) {
+  final records = {
+    for (final i in _namedOps(e.details))
+      if (i < indexes.length) indexes[i],
+  }.toList()..sort();
   if (e.code == 'invalid_argument' && e.details?['reason'] == 'idempotency_key_reuse') {
     return SaveslotException(
       'key_reused',
@@ -749,15 +797,21 @@ SaveslotException _partError(SaveslotException e, WriteResult written, int n, in
       status: e.status,
       details: e.details,
       written: written,
+      records: records.isEmpty ? null : records,
       cause: e,
     );
   }
+  final which = records.isEmpty
+      ? ''
+      : ' (write ${n + 1} of $total; record${records.length == 1 ? '' : 's'} '
+            '${records.join(', ')})';
   return SaveslotException(
     e.code,
-    e.message,
+    '${e.message}$which',
     status: e.status,
     details: e.details,
     written: written,
+    records: records.isEmpty ? null : records,
     cause: e.cause ?? e,
   );
 }

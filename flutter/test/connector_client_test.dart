@@ -194,6 +194,12 @@ class FakeService {
   /// Refuses a draft with `labels` as the service itself does: a key it does not know.
   final bool refuseLabels;
 
+  /// A field value the fake refuses as `validation_failed`, naming the op that has it.
+  final Object? invalid;
+
+  /// A revoke refused as `malformed`, naming the op at this index of its write.
+  final int? refuseRevokeOp;
+
   FakeService(
     this.slot, {
     this.draftOutcome = 'applied',
@@ -203,6 +209,8 @@ class FakeService {
     this.growOutcome = 'applied',
     this.raced = false,
     this.refuseLabels = false,
+    this.invalid,
+    this.refuseRevokeOp,
   }) : statuses = [...statuses];
 
   late final http = fakeHttp(seen, answer);
@@ -428,6 +436,36 @@ class FakeService {
         });
       }
       if (done != null) return json(200, {...done.$2, 'replayed': true});
+      final sent = [
+        for (final op in (req.body! as Map<String, Object?>)['ops']! as List<Object?>)
+          op! as Map<String, Object?>,
+      ];
+      final refused = refuseRevokeOp;
+      if (refused != null && refused < sent.length && sent[refused]['intent'] == 'revoke') {
+        return json(400, {
+          'error': {
+            'code': 'invalid_argument',
+            'reason': 'malformed',
+            'param': 'ops/$refused/external_key',
+            'message': 'malformed',
+          },
+        });
+      }
+      for (final (i, op) in sent.indexed) {
+        final set = op['set'];
+        if (invalid == null || set is! Map<String, Object?>) continue;
+        final field = set.entries.where((e) => e.value == invalid).firstOrNull?.key;
+        if (field == null) continue;
+        return json(422, {
+          'error': {
+            'code': 'validation_failed',
+            'message': 'a value is not valid',
+            'details': [
+              {'op': i, 'table': op['table'], 'field': field, 'code': 'type_mismatch'},
+            ],
+          },
+        });
+      }
       final keyed = [
         for (final op in (req.body! as Map<String, Object?>)['ops']! as List<Object?>)
           if ((op! as Map<String, Object?>).containsKey('external_key')) op as Map<String, Object?>,
@@ -1253,6 +1291,28 @@ void main() {
       },
     );
 
+    test("names the caller's record when the service refuses an op of a later part", () async {
+      final service = FakeService(ridesState(), invalid: -1);
+      final sdk = base(service, MailProvider([rides, notes])).build();
+      await sdk.init();
+      // Notes between the rides: a ride's index in the call is not its index in its part.
+      final records = <SlotRecord>[
+        for (var i = 0; i < 150; i++) ...[Ride('r-$i', i), Note('note $i')],
+      ];
+      // Ride 130 is op 30 of the second part of rides, and record 260 of the call.
+      records[260] = Ride('r-130', -1);
+      final error = await caught(() => sdk.write(records));
+      expect(error?.code, 'validation_failed');
+      expect(error?.status, 422);
+      expect(error?.records, [260]);
+      expect(error?.details?['details'], [
+        {'op': 30, 'table': 'mail.rides', 'field': 'fare', 'code': 'type_mismatch'},
+      ]);
+      expect(error?.written, const WriteResult(records: 300, created: 100));
+      expect(error?.message, contains('write 2 of 4; record 260'));
+      expect(service.posts(), hasLength(2));
+    });
+
     test(
       'refuses at init a slot whose table has another key, or a key when none is declared',
       () async {
@@ -1308,6 +1368,23 @@ void main() {
   });
 
   group('revokes by source key', () {
+    test(
+      "revoke names the caller's record when the service refuses an op of a later part",
+      () async {
+        final service = FakeService(ridesState(), refuseRevokeOp: 10);
+        final sdk = base(service, MailProvider([rides, notes])).build();
+        await sdk.init();
+        final error = await caught(
+          () => sdk.revoke([for (var i = 0; i < 150; i++) Ride('r-$i', 0)]),
+        );
+        // Part 1 has records 0–99: its op 10 is record 10, refused at once.
+        expect(error?.code, 'invalid_argument');
+        expect(error?.records, [10]);
+        expect(error?.written, const WriteResult(records: 150));
+        expect(error?.message, endsWith('(write 1 of 2; record 10)'));
+      },
+    );
+
     test(
       "revokes by source key, grouped by table, at most 100 to a write, with the slot's version",
       () async {
