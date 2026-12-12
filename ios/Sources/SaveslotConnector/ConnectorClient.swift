@@ -187,6 +187,8 @@ public actor ConnectorClient {
         try ready()
         var order: [String] = []
         var byTable: [String: (info: TableInfo, fields: [[String: JSONValue]])] = [:]
+        // Per table: the index in `records` of the record each op is made from.
+        var indexes: [String: [Int]] = [:]
         // Per keyed table: each source key seen in this call, and the record that had it first.
         var seenKeys: [String: [String: Int]] = [:]
         for (index, record) in records.enumerated() {
@@ -213,11 +215,12 @@ public actor ConnectorClient {
                 byTable[lower] = (info, [])
             }
             byTable[lower]!.fields.append(fields)
+            indexes[lower, default: []].append(index)
         }
         let task = task ?? manifest.id
         try checkHeaderText("X-Task-Id", task)
         // Every part and its key first, every key checked, so nothing is sent when one is unusable.
-        var parts: [(info: TableInfo, ops: [JSONValue], key: String?)] = []
+        var parts: [(info: TableInfo, ops: [JSONValue], indexes: [Int], key: String?)] = []
         for lower in order {
             let (info, fields) = byTable[lower]!
             let table = JSONValue.string("\(info.slot).\(info.table)")
@@ -236,7 +239,8 @@ public actor ConnectorClient {
             for from in stride(from: 0, to: ops.count, by: Self.recordsPerWrite) {
                 let partKey = key.map { "\($0).\(info.table).\(from / Self.recordsPerWrite)" }
                 if let partKey { try checkHeaderText("Idempotency-Key", partKey) }
-                parts.append((info, Array(ops[from..<min(from + Self.recordsPerWrite, ops.count)]), partKey))
+                let to = min(from + Self.recordsPerWrite, ops.count)
+                parts.append((info, Array(ops[from..<to]), Array(indexes[lower]![from..<to]), partKey))
             }
         }
         var result = WriteResult(records: records.count)
@@ -247,7 +251,7 @@ public actor ConnectorClient {
                     ["sv": part.info.sv, "ops": .array(part.ops)],
                     WriteOptions(idempotencyKey: part.key, task: task))
             } catch {
-                throw partError(error, written: result, n: n, total: parts.count)
+                throw partError(error, written: result, n: n, total: parts.count, indexes: part.indexes)
             }
             if receipt.replayed {
                 result.replayed += part.ops.count
@@ -286,6 +290,8 @@ public actor ConnectorClient {
         try ready()
         var order: [String] = []
         var byTable: [String: (info: TableInfo, ops: [JSONValue])] = [:]
+        // Per table: the index in `records` of the record each op is made from.
+        var indexes: [String: [Int]] = [:]
         for (index, record) in records.enumerated() {
             let name = record.table()
             let lower = asciiLowercased(name)
@@ -307,6 +313,7 @@ public actor ConnectorClient {
                 order.append(lower)
                 byTable[lower] = (info, [])
             }
+            indexes[lower, default: []].append(index)
             byTable[lower]!.ops.append([
                 "intent": "revoke", "table": .string("\(info.slot).\(info.table)"),
                 "external_key": .object(externalKey),
@@ -315,13 +322,14 @@ public actor ConnectorClient {
         let task = task ?? manifest.id
         try checkHeaderText("X-Task-Id", task)
         // Every part and its key first, every key checked, so nothing is sent when one is unusable.
-        var parts: [(info: TableInfo, ops: [JSONValue], key: String?)] = []
+        var parts: [(info: TableInfo, ops: [JSONValue], indexes: [Int], key: String?)] = []
         for lower in order {
             let (info, ops) = byTable[lower]!
             for from in stride(from: 0, to: ops.count, by: Self.recordsPerWrite) {
                 let partKey = key.map { "\($0).revoke.\(info.table).\(from / Self.recordsPerWrite)" }
                 if let partKey { try checkHeaderText("Idempotency-Key", partKey) }
-                parts.append((info, Array(ops[from..<min(from + Self.recordsPerWrite, ops.count)]), partKey))
+                let to = min(from + Self.recordsPerWrite, ops.count)
+                parts.append((info, Array(ops[from..<to]), Array(indexes[lower]![from..<to]), partKey))
             }
         }
         var result = RevokeResult(records: records.count)
@@ -332,7 +340,9 @@ public actor ConnectorClient {
                     ["sv": part.info.sv, "ops": .array(part.ops)],
                     WriteOptions(idempotencyKey: part.key, task: task))
             } catch {
-                throw partError(error, written: WriteResult(records: records.count), n: n, total: parts.count)
+                throw partError(
+                    error, written: WriteResult(records: records.count), n: n, total: parts.count,
+                    indexes: part.indexes)
             }
             if receipt.replayed {
                 result.replayed += part.ops.count
@@ -598,20 +608,60 @@ private func keyOf(_ fields: [String: JSONValue], _ key: [String], table: String
     return String(decoding: try JSONValue.array(values).jsonData(), as: UTF8.self)
 }
 
-/// An error from part `n` of a write, with what the call had applied before it. A part the
-/// service refused because its key was used with other records is `key_reused`.
-private func partError(_ e: any Error, written: WriteResult, n: Int, total: Int) -> any Error {
+/// The ops a refusal from the service names, by their index in the write (`ops/<i>` in `param`
+/// or in a detail's `path`, a detail's `op`, the `ops` of `duplicate_external_key`).
+private func namedOps(_ error: [String: JSONValue]?) -> [Int] {
+    guard let error else { return [] }
+    var found: [Int] = []
+    func fromPath(_ p: JSONValue?) {
+        guard let p = p?.stringValue, let m = try? /^ops\/(\d+)(?:\/|$)/.firstMatch(in: p),
+            let i = Int(m.1)
+        else { return }
+        found.append(i)
+    }
+    func fromIndex(_ i: JSONValue?) {
+        // As `Number.isSafeInteger`: a whole number, 2.0 included.
+        switch i {
+        case let .int(n)? where n >= 0: found.append(n)
+        case let .double(d)? where d >= 0 && d == d.rounded() && d <= 9_007_199_254_740_991:
+            found.append(Int(d))
+        default: break
+        }
+    }
+    fromPath(error["param"])
+    for i in error["ops"]?.arrayValue ?? [] { fromIndex(i) }
+    for d in error["details"]?.arrayValue ?? [] {
+        guard d.objectValue != nil else { continue }
+        fromIndex(d["op"])
+        fromPath(d["path"])
+    }
+    return found
+}
+
+/// An error from part `n` of a write, with what the call had applied before it, and the records
+/// (by their index in the call, from `indexes`) whose ops the refusal names. A part the service
+/// refused because its key was used with other records is `key_reused`.
+private func partError(_ e: any Error, written: WriteResult, n: Int, total: Int, indexes: [Int])
+    -> any Error
+{
     guard let e = e as? SaveslotError else { return e }
+    let records = Array(Set(namedOps(e.details).filter { $0 < indexes.count }.map { indexes[$0] })).sorted()
+    let named = records.isEmpty ? nil : records
     if e.code == "invalid_argument" && e.details?["reason"] == "idempotency_key_reuse" {
         return SaveslotError(
             "key_reused",
             "this key was used before with other records: write \(n + 1) of \(total) was refused, "
                 + "the \(n) before it are applied; retry with the records first sent under this key, in "
                 + "the same order, or write the rest under a new key",
-            status: e.status, details: e.details, written: written, cause: e)
+            status: e.status, details: e.details, written: written, cause: e, records: named)
     }
+    let which =
+        records.isEmpty
+        ? ""
+        : " (write \(n + 1) of \(total); record\(records.count == 1 ? "" : "s") \(records.map(String.init).joined(separator: ", ")))"
     return SaveslotError(
-        e.code, e.message, status: e.status, details: e.details, written: written, cause: e.cause ?? e)
+        e.code, e.message + which, status: e.status, details: e.details, written: written,
+        cause: e.cause ?? e, records: named)
 }
 
 /// Sets up a `ConnectorClient`. Each setter returns the builder, so calls can be chained.

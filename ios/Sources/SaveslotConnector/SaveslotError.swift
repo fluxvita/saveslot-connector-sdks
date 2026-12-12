@@ -32,6 +32,11 @@ public struct SaveslotError: Error, Sendable, CustomStringConvertible {
     public let written: WriteResult?
     /// The error this one comes from, if any. Never one that quotes the credential.
     public let cause: (any Error)?
+    /// On a refusal of a `write` or `revoke` part by the service that names ops of that part (by
+    /// `param`, a detail, or `ops`): the indexes, in the records given to the call, of the records
+    /// those ops were made from, in ascending order. `details` keeps the service's indexes, which
+    /// count within the part.
+    public let records: [Int]?
 
     public init(
         _ code: String,
@@ -39,7 +44,8 @@ public struct SaveslotError: Error, Sendable, CustomStringConvertible {
         status: Int? = nil,
         details: [String: JSONValue]? = nil,
         written: WriteResult? = nil,
-        cause: (any Error)? = nil
+        cause: (any Error)? = nil,
+        records: [Int]? = nil
     ) {
         self.code = code
         self.message = message
@@ -47,6 +53,7 @@ public struct SaveslotError: Error, Sendable, CustomStringConvertible {
         self.details = details
         self.written = written
         self.cause = cause
+        self.records = records
     }
 
     public var description: String { "\(code): \(message)" }

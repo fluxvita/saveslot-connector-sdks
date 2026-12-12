@@ -108,6 +108,10 @@ private final class FakeService: @unchecked Sendable {
     private var raced: Bool
     /// Refuses a draft with `labels`, as the service itself does: it keeps none.
     private let refusesLabels: Bool
+    /// A field value the fake refuses as `validation_failed`, naming the op that has it.
+    private let invalid: JSONValue?
+    /// A revoke refused as `malformed`, naming the op at this index of its write.
+    private let refuseRevokeOp: Int?
     private var statuses: [Int]
     /// How a write by this source key (its `external_key`) ends, other than by comparison.
     private let byKey: [JSONValue: String]
@@ -120,7 +124,8 @@ private final class FakeService: @unchecked Sendable {
 
     init(
         _ state: SlotState?, draftOutcome: String = "applied", growOutcome: String = "applied",
-        raced: Bool = false, refusesLabels: Bool = false, statuses: [Int] = [],
+        raced: Bool = false, refusesLabels: Bool = false, invalid: JSONValue? = nil,
+        refuseRevokeOp: Int? = nil, statuses: [Int] = [],
         byKey: [JSONValue: String] = [:], changes: [String: Change] = [:]
     ) {
         slot = state
@@ -128,6 +133,8 @@ private final class FakeService: @unchecked Sendable {
         self.growOutcome = growOutcome
         self.raced = raced
         self.refusesLabels = refusesLabels
+        self.invalid = invalid
+        self.refuseRevokeOp = refuseRevokeOp
         self.statuses = statuses
         self.byKey = byKey
         self.changes = changes
@@ -261,7 +268,22 @@ private final class FakeService: @unchecked Sendable {
                 replayed["replayed"] = true
                 return json(.object(replayed))
             }
-            let keyed = req.body!["ops"]!.arrayValue!.filter { $0["external_key"] != nil }
+            let sent = req.body!["ops"]!.arrayValue!
+            if let i = refuseRevokeOp, i < sent.count, sent[i]["intent"] == "revoke" {
+                return reply(400, #"{"error":{"code":"invalid_argument","reason":"malformed","param":"ops/\#(i)/external_key","message":"malformed"}}"#)
+            }
+            if let invalid {
+                for (i, op) in sent.enumerated() {
+                    guard let field = op["set"]?.objectValue?.first(where: { $0.value == invalid })?.key else { continue }
+                    return json([
+                        "error": [
+                            "code": "validation_failed", "message": "a value is not valid",
+                            "details": [["op": .int(i), "table": op["table"]!, "field": .string(field), "code": "type_mismatch"]],
+                        ],
+                    ], status: 422)
+                }
+            }
+            let keyed = sent.filter { $0["external_key"] != nil }
             var summary = ["created": 0, "updated": 0, "unchanged": 0, "pending": 0, "skipped": 0]
             if keyed.contains(where: { $0["intent"] == "revoke" }) { summary["revoked"] = 0 }
             let outcomes: [JSONValue] = keyed.map { op in
@@ -292,8 +314,8 @@ private final class FakeService: @unchecked Sendable {
         return reply(404, #"{"error":{"code":"not_found","message":"no such thing"}}"#)
     }
 
-    private func json(_ value: JSONValue) -> Answer {
-        reply(200, String(decoding: try! value.jsonData(), as: UTF8.self))
+    private func json(_ value: JSONValue, status: Int = 200) -> Answer {
+        reply(status, String(decoding: try! value.jsonData(), as: UTF8.self))
     }
 }
 
@@ -800,6 +822,25 @@ private func notes(_ n: Int, _ prefix: String = "note") -> [any SlotRecord] {
         #expect(service.posts().isEmpty)
     }
 
+    @Test func namesTheCallersRecordWhenTheServiceRefusesAnOpOfALaterPart() async throws {
+        let service = FakeService(ridesState(), invalid: -1)
+        let sdk = try base(service, provider: MailProvider(tables: [rides, notes])).build()
+        try await sdk.initialize()
+        // Notes between the rides: a ride's index in the call is not its index in its part.
+        var records: [any SlotRecord] = []
+        for i in 0..<150 { records += [Ride(id: "r-\(i)", fare: i), Note(text: "note \(i)")] }
+        // Ride 130 is op 30 of the second part of rides, and record 260 of the call.
+        records[260] = Ride(id: "r-130", fare: -1)
+        let error = await caught { _ = try await sdk.write(records) }
+        #expect(error?.code == "validation_failed")
+        #expect(error?.status == 422)
+        #expect(error?.records == [260])
+        #expect(error?.details?["details"] == [["op": 30, "table": "mail.rides", "field": "fare", "code": "type_mismatch"]])
+        #expect(error?.written == WriteResult(records: 300, created: 100))
+        #expect(error?.message.contains("write 2 of 4; record 260") == true)
+        #expect(service.posts().count == 2)
+    }
+
     @Test func refusesAtInitializeASlotWhoseTableHasAnotherKeyOrAKeyWhenNoneIsDeclared() async throws {
         var other = ridesState()
         other.tables[0].externalKey = ["ride_id"]
@@ -932,6 +973,18 @@ private func notes(_ n: Int, _ prefix: String = "note") -> [any SlotRecord] {
         #expect(null?.code == "invalid_argument")
         #expect(null?.details == ["table": "rides", "record": 0, "field": "origin"])
         #expect(service.posts().isEmpty)
+    }
+
+    @Test func revokeNamesTheCallersRecordWhenTheServiceRefusesAnOpOfALaterPart() async throws {
+        let service = FakeService(ridesState(), refuseRevokeOp: 10)
+        let sdk = try base(service, provider: MailProvider(tables: [rides, notes])).build()
+        try await sdk.initialize()
+        let error = await caught { _ = try await sdk.revoke((0..<150).map { Ride(id: "r-\($0)", fare: 0) }) }
+        // Part 1 has records 0–99: its op 10 is record 10, refused at once.
+        #expect(error?.code == "invalid_argument")
+        #expect(error?.records == [10])
+        #expect(error?.written == WriteResult(records: 150))
+        #expect(error?.message.hasSuffix("(write 1 of 2; record 10)") == true)
     }
 
     @Test func revokeGivesTheRecordsGivenWithAnyErrorOnceSendingHasStarted() async throws {
