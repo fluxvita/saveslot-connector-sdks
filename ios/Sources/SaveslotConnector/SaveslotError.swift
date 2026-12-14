@@ -12,8 +12,10 @@ import Foundation
 /// - `key_reused`: a `write` under a `key` already used with other records; `written` says what
 ///   this call had applied before it;
 /// - `invalid_schema`: `defineSchema` declared something unusable;
-/// - `schema_mismatch`: the slot lacks a declared table or field;
-/// - `schema_pending`: creating the slot waits for the user's confirmation;
+/// - `schema_mismatch`: the slot lacks a declared required field (which `initialize()` does not
+///   add), or a table's source key is not the declared one;
+/// - `schema_pending`: creating the slot waits for the user's confirmation; or a write to a table
+///   a draft adding to it waits for;
 /// - `not_built`: `ConnectorClient.with()` before `build()`; `already_built`: `build()` a second
 ///   time;
 /// - `not_initialized`: `initialize()` has not succeeded;
@@ -30,6 +32,11 @@ public struct SaveslotError: Error, Sendable, CustomStringConvertible {
     public let written: WriteResult?
     /// The error this one comes from, if any. Never one that quotes the credential.
     public let cause: (any Error)?
+    /// On a refusal of a `write` or `revoke` part by the service that names ops of that part (by
+    /// `param`, a detail, or `ops`): the indexes, in the records given to the call, of the records
+    /// those ops were made from, in ascending order. `details` keeps the service's indexes, which
+    /// count within the part.
+    public let records: [Int]?
 
     public init(
         _ code: String,
@@ -37,7 +44,8 @@ public struct SaveslotError: Error, Sendable, CustomStringConvertible {
         status: Int? = nil,
         details: [String: JSONValue]? = nil,
         written: WriteResult? = nil,
-        cause: (any Error)? = nil
+        cause: (any Error)? = nil,
+        records: [Int]? = nil
     ) {
         self.code = code
         self.message = message
@@ -45,6 +53,7 @@ public struct SaveslotError: Error, Sendable, CustomStringConvertible {
         self.details = details
         self.written = written
         self.cause = cause
+        self.records = records
     }
 
     public var description: String { "\(code): \(message)" }

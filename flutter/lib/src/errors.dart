@@ -11,8 +11,10 @@ class SaveslotException implements Exception {
   /// - `key_reused`: a `write` under a `key` already used with other records; [written] says what
   ///   this call had applied before it;
   /// - `invalid_schema`: `defineSchema` declared something unusable;
-  /// - `schema_mismatch`: the slot lacks a declared table or field;
-  /// - `schema_pending`: creating the slot waits for the user's confirmation;
+  /// - `schema_mismatch`: the slot lacks a declared required field (which `init` does not add),
+  ///   or a table's source key is not the declared one;
+  /// - `schema_pending`: creating the slot waits for the user's confirmation; or a write to a
+  ///   table a draft adding to it waits for;
   /// - `not_built`: [ConnectorClient.instance] before `build()`; `already_built`: `build()` a
   ///   second time;
   /// - `not_initialized`: `init` has not succeeded;
@@ -31,6 +33,12 @@ class SaveslotException implements Exception {
   /// error. Writes it counts are applied, and stay applied.
   final WriteResult? written;
 
+  /// On a refusal of a write or revoke part by the service that names ops of that part (by
+  /// `param`, a detail, or `ops`): the indexes, in the records given to the call, of the records
+  /// those ops were made from, in ascending order. [details] keeps the service's indexes, which
+  /// count within the part.
+  final List<int>? records;
+
   /// What caused it, when it was not the service's answer.
   final Object? cause;
 
@@ -40,6 +48,7 @@ class SaveslotException implements Exception {
     this.status,
     this.details,
     this.written,
+    this.records,
     this.cause,
   });
 

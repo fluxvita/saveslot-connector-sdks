@@ -1,8 +1,8 @@
 package com.fluxvita.saveslot.connector
 
 // Slot and table definitions, as a connector declares them. Only what the service accepts today is
-// here: aliases, and changing an existing slot, come with later versions of the service, which
-// answers `not_in_this_version` to each, so this version of the SDK does not offer them.
+// here. Aliases come later. Of the changes to an existing slot, the SDK makes only those a slot that
+// grows needs: new tables and new optional fields (`init`).
 
 /** Field types. */
 enum class FieldType(
@@ -51,6 +51,8 @@ data class FieldDefinition(
     val max: Any? = null,
     /** `ref`: the table pointed at, in the same slot. */
     val ref: FieldRef? = null,
+    /** What the field is called in people's languages, by BCP 47 language tag; see [TableDefinition.labels]. */
+    val labels: Map<String, String>? = null,
 )
 
 /** The granularity of a state table's values. */
@@ -97,4 +99,54 @@ data class TableDefinition(
      * written it adds a row, after that it updates that row.
      */
     val externalKey: List<String>? = null,
+    /**
+     * What the table is called in people's languages, by BCP 47 language tag (`en`, `zh-CN`):
+     * `mapOf("en" to "Messages", "zh-CN" to "邮件")`. A host shows them when someone reads a source's
+     * records or picks what to take from a source. They go to connector-core with the schema draft;
+     * a slot's own schema has no labels, so the service itself does not keep them.
+     */
+    val labels: Map<String, String>? = null,
 )
+
+/**
+ * Fields many sources share, ready to put in a table, each with its names in people's languages, so
+ * connector authors do not translate them again. Use one as it is, or with changes:
+ * `CommonFields.startAt.copy(required = true)`.
+ */
+object CommonFields {
+    /** When the record started: a sleep, a workout, a reading's moment. */
+    val startAt =
+        FieldDefinition(
+            name = "start_at",
+            type = FieldType.ZONED_DATETIME,
+            description = "When it started",
+            labels = mapOf("en" to "Start", "zh-CN" to "开始时间", "zh-TW" to "開始時間"),
+        )
+
+    /** When the record ended. */
+    val endAt =
+        FieldDefinition(
+            name = "end_at",
+            type = FieldType.ZONED_DATETIME,
+            description = "When it ended",
+            labels = mapOf("en" to "End", "zh-CN" to "结束时间", "zh-TW" to "結束時間"),
+        )
+
+    /** The app that wrote the record into the source, e.g. a phone's health store. */
+    val sourceApp =
+        FieldDefinition(
+            name = "source_app",
+            type = FieldType.TEXT,
+            description = "The app that wrote it",
+            labels = mapOf("en" to "App", "zh-CN" to "来源应用", "zh-TW" to "來源應用程式"),
+        )
+
+    /** The device the record was measured or made on. */
+    val device =
+        FieldDefinition(
+            name = "device",
+            type = FieldType.TEXT,
+            description = "The device it came from",
+            labels = mapOf("en" to "Device", "zh-CN" to "设备", "zh-TW" to "裝置"),
+        )
+}

@@ -99,6 +99,18 @@ class WriteReceipt {
   });
 }
 
+/// A slot's schema document, to change and hand back as a draft.
+class SlotSchema {
+  /// The slot's schema version: the document's `base_version`.
+  final num sv;
+
+  /// The whole document, as the service gives it (`base_version` and, from the service, IDs
+  /// filled in).
+  final Map<String, Object?> document;
+
+  const SlotSchema(this.sv, this.document);
+}
+
 /// The parts of a schema-draft receipt the SDK reads.
 class DraftReceipt {
   final String draft;
@@ -227,6 +239,18 @@ class SaveslotClient {
 
   static SlotSummary _withTables(SlotSummary s, List<(String, String)> tables) =>
       SlotSummary(s.slot, s.slotId, s.sv, s.timezone, tables);
+
+  /// A slot's schema document (`GET /v1/slots/{slot}/schema`).
+  Future<SlotSchema> getSchema(String slot) async {
+    final reply = await _call('GET', 'v1/slots/${Uri.encodeComponent(slot)}/schema');
+    if (reply is! Map<String, Object?> ||
+        reply['sv'] is! num ||
+        reply['document'] is! Map<String, Object?> ||
+        (reply['document']! as Map<String, Object?>)['tables'] is! List<Object?>) {
+      throw const SaveslotException('bad_reply', 'the schema answer has no document');
+    }
+    return SlotSchema(reply['sv']! as num, reply['document']! as Map<String, Object?>);
+  }
 
   /// The named tables of a slot.
   Future<List<TableInfo>> getTables(String slot, List<String> tables) async {

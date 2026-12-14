@@ -192,6 +192,19 @@ final class SaveslotClient: Sendable {
         return DraftReceipt(draft: draft, outcome: reply["outcome"]?.stringValue)
     }
 
+    /// A slot's schema document (`GET /v1/slots/{slot}/schema`), to change and hand back as a
+    /// draft: the slot's schema version (`base_version`), and the whole document as the service
+    /// gives it.
+    func getSchema(_ slot: String) async throws -> (sv: JSONValue, document: [String: JSONValue]) {
+        let reply = try await call("GET", "v1/slots/\(uriComponent(slot))/schema")
+        guard let sv = reply["sv"], sv.isNumber, let document = reply["document"]?.objectValue,
+            document["tables"]?.arrayValue != nil
+        else {
+            throw SaveslotError("bad_reply", "the schema answer has no document")
+        }
+        return (sv, document)
+    }
+
     private func call(
         _ method: String, _ path: String, _ body: JSONValue? = nil, _ extra: [String: String] = [:]
     ) async throws -> JSONValue {

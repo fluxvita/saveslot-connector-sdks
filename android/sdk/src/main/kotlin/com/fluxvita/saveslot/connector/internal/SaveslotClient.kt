@@ -99,6 +99,14 @@ internal data class DraftReceipt(
     val outcome: String?,
 )
 
+/** A slot's schema document, to change and hand back as a draft. */
+internal data class SlotSchema(
+    /** The slot's schema version: the document's `base_version`. */
+    val sv: Long,
+    /** The whole document, as the service gives it (`base_version` and, from the service, IDs filled in). */
+    val document: JsonObject,
+)
+
 /** Headers the SDK sets itself; extra headers may not name them. */
 internal val RESERVED_HEADERS =
     listOf("authorization", "content-type", "accept", "user-agent", "x-task-id", "idempotency-key", "prefer")
@@ -208,6 +216,17 @@ internal class SaveslotClient(
             cursor = reply.asObject()?.text("next_cursor")
         } while (cursor != null)
         return found?.copy(tables = tables)
+    }
+
+    /** A slot's schema document (`GET /v1/slots/{slot}/schema`). */
+    suspend fun getSchema(slot: String): SlotSchema {
+        val reply = call("GET", "v1/slots/${encodeUriComponent(slot)}/schema").asObject()
+        val sv = reply?.number("sv")
+        val document = reply?.get("document").asObject()
+        if (sv == null || document == null || document["tables"] !is JsonArray) {
+            throw SaveslotException("bad_reply", "the schema answer has no document")
+        }
+        return SlotSchema(sv.toLong(), document)
     }
 
     /** The named tables of a slot. */

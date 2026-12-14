@@ -9,6 +9,46 @@
 
 import Foundation
 
+/// A draft adding to the slot that waits for the user's confirmation, and the tables it adds to.
+public struct PendingDraft: Sendable, Hashable {
+    /// The draft's ID.
+    public var draft: String
+    /// The declared tables the draft adds, or adds fields to: not written to until it applies.
+    public var tables: [String]
+
+    public init(draft: String, tables: [String]) {
+        self.draft = draft
+        self.tables = tables
+    }
+}
+
+/// What `initialize()` found.
+public struct InitResult: Sendable, Hashable {
+    /// A draft `initialize()` sent to add tables or optional fields, still waiting for the user's
+    /// confirmation; nil when none waits. Its tables are not written to until it applies: call
+    /// `initialize()` again to find out.
+    public var pending: PendingDraft?
+
+    public init(pending: PendingDraft?) {
+        self.pending = pending
+    }
+}
+
+/// How a slot differs from what `defineSchema` declares.
+struct Difference {
+    /// The declared tables the slot has, as it has them.
+    let infos: [TableInfo]
+    /// Declared tables the slot lacks.
+    let missingTables: [TableDefinition]
+    /// Declared optional fields the slot's tables lack.
+    let missingFields: [(declared: TableDefinition, info: TableInfo, fields: [FieldDefinition])]
+    /// What cannot be added: required fields the slot lacks, another source key.
+    let problems: [JSONValue]
+}
+
+/// Drafts sent again when another one changed the slot first (`draft_outdated`), before giving up.
+let draftAttempts = 3
+
 public actor ConnectorClient {
     /// This SDK's version, sent in `User-Agent`.
     public static let sdkVersion = "0.0.1"
@@ -29,7 +69,10 @@ public actor ConnectorClient {
     private var keys: [String: [String]] = [:]
     /// Whether `initialize()` has succeeded.
     public private(set) var initialized = false
-    private var initializing: Task<Void, any Error>?
+    private var initializing: Task<InitResult, any Error>?
+    /// A draft adding to the slot, sent by this instance, that waits for the user's confirmation;
+    /// nil when none waits.
+    public private(set) var pending: PendingDraft?
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var instance: ConnectorClient?
@@ -83,22 +126,39 @@ public actor ConnectorClient {
     /// 2. reads the slot, which also checks that the service answers and accepts the credential;
     /// 3. when the slot does not exist, creates it with all its tables in one schema draft (the
     ///    credential needs `saveslot.schema` and must not be limited to other slots);
-    /// 4. checks that every declared table is there with the declared fields and the declared source
+    /// 4. when the slot exists and lacks declared tables, or declared optional fields of its tables,
+    ///    adds them in one schema draft on the slot's current schema (`base_version`), listing only
+    ///    the tables it adds or adds fields to, each as the slot has it with the new fields after its
+    ///    own (the credential needs `saveslot.schema`). When another draft changed the slot first, it
+    ///    reads the slot again and drafts again on that;
+    /// 5. checks that every declared table is there with the declared fields and the declared source
     ///    key (none when none is declared), and throws `schema_mismatch` when not, changing nothing.
     ///    It compares names only, not field types or whether a field is required: a field of another
     ///    type in an existing slot shows at `write`, as the service's refusal.
     ///
-    /// This version cannot change a slot that exists. A creation that waits for the user's
-    /// confirmation throws `schema_pending`. Every other operation throws `not_initialized` until
-    /// this has succeeded. Calling it again after it succeeded does nothing; after it failed, it
-    /// starts again. Called again while it runs, the calls share one initialization.
-    public func initialize() async throws {
-        if initialized { return }
+    /// Only new tables and new optional fields are added. A declared field the slot lacks that is
+    /// required, a source key other than the slot's, and every other difference are
+    /// `schema_mismatch`, found before anything is sent: declare what the slot has, or write to a
+    /// new slot.
+    ///
+    /// A creation that waits for the user's confirmation throws `schema_pending`. A draft adding to
+    /// the slot that waits for it (the service asks for it when a field is added to a table that
+    /// has rows) does not: `initialize()` returns it in `pending`, the tables it adds to are not
+    /// written to (`write` and `revoke` throw `schema_pending`), and the other tables are written as
+    /// usual. Calling `initialize()` again reads the slot again, without sending the draft again,
+    /// and clears `pending` once it applied.
+    ///
+    /// Every other operation throws `not_initialized` until this has succeeded. Calling it again
+    /// after it succeeded, with nothing pending, does nothing; after it failed, it starts again.
+    /// Called again while it runs, the calls share one initialization.
+    @discardableResult
+    public func initialize() async throws -> InitResult {
+        if initialized && pending == nil { return InitResult(pending: nil) }
         if let running = initializing { return try await running.value }
         let running = Task { try await self.prepare() }
         initializing = running
         defer { initializing = nil }
-        try await running.value
+        return try await running.value
     }
 
     /// Writes records grouped by table, at most `recordsPerWrite` to a write. Before sending
@@ -127,11 +187,14 @@ public actor ConnectorClient {
         try ready()
         var order: [String] = []
         var byTable: [String: (info: TableInfo, fields: [[String: JSONValue]])] = [:]
+        // Per table: the index in `records` of the record each op is made from.
+        var indexes: [String: [Int]] = [:]
         // Per keyed table: each source key seen in this call, and the record that had it first.
         var seenKeys: [String: [String: Int]] = [:]
         for (index, record) in records.enumerated() {
             let name = record.table()
             let lower = asciiLowercased(name)
+            try checkNotWaiting(name)
             guard let info = tables[lower] else {
                 throw SaveslotError("unknown_table", "the connector did not declare a table \(name)")
             }
@@ -152,11 +215,12 @@ public actor ConnectorClient {
                 byTable[lower] = (info, [])
             }
             byTable[lower]!.fields.append(fields)
+            indexes[lower, default: []].append(index)
         }
         let task = task ?? manifest.id
         try checkHeaderText("X-Task-Id", task)
         // Every part and its key first, every key checked, so nothing is sent when one is unusable.
-        var parts: [(info: TableInfo, ops: [JSONValue], key: String?)] = []
+        var parts: [(info: TableInfo, ops: [JSONValue], indexes: [Int], key: String?)] = []
         for lower in order {
             let (info, fields) = byTable[lower]!
             let table = JSONValue.string("\(info.slot).\(info.table)")
@@ -175,7 +239,8 @@ public actor ConnectorClient {
             for from in stride(from: 0, to: ops.count, by: Self.recordsPerWrite) {
                 let partKey = key.map { "\($0).\(info.table).\(from / Self.recordsPerWrite)" }
                 if let partKey { try checkHeaderText("Idempotency-Key", partKey) }
-                parts.append((info, Array(ops[from..<min(from + Self.recordsPerWrite, ops.count)]), partKey))
+                let to = min(from + Self.recordsPerWrite, ops.count)
+                parts.append((info, Array(ops[from..<to]), Array(indexes[lower]![from..<to]), partKey))
             }
         }
         var result = WriteResult(records: records.count)
@@ -186,7 +251,7 @@ public actor ConnectorClient {
                     ["sv": part.info.sv, "ops": .array(part.ops)],
                     WriteOptions(idempotencyKey: part.key, task: task))
             } catch {
-                throw partError(error, written: result, n: n, total: parts.count)
+                throw partError(error, written: result, n: n, total: parts.count, indexes: part.indexes)
             }
             if receipt.replayed {
                 result.replayed += part.ops.count
@@ -225,9 +290,12 @@ public actor ConnectorClient {
         try ready()
         var order: [String] = []
         var byTable: [String: (info: TableInfo, ops: [JSONValue])] = [:]
+        // Per table: the index in `records` of the record each op is made from.
+        var indexes: [String: [Int]] = [:]
         for (index, record) in records.enumerated() {
             let name = record.table()
             let lower = asciiLowercased(name)
+            try checkNotWaiting(name)
             guard let info = tables[lower] else {
                 throw SaveslotError("unknown_table", "the connector did not declare a table \(name)")
             }
@@ -245,6 +313,7 @@ public actor ConnectorClient {
                 order.append(lower)
                 byTable[lower] = (info, [])
             }
+            indexes[lower, default: []].append(index)
             byTable[lower]!.ops.append([
                 "intent": "revoke", "table": .string("\(info.slot).\(info.table)"),
                 "external_key": .object(externalKey),
@@ -253,13 +322,14 @@ public actor ConnectorClient {
         let task = task ?? manifest.id
         try checkHeaderText("X-Task-Id", task)
         // Every part and its key first, every key checked, so nothing is sent when one is unusable.
-        var parts: [(info: TableInfo, ops: [JSONValue], key: String?)] = []
+        var parts: [(info: TableInfo, ops: [JSONValue], indexes: [Int], key: String?)] = []
         for lower in order {
             let (info, ops) = byTable[lower]!
             for from in stride(from: 0, to: ops.count, by: Self.recordsPerWrite) {
                 let partKey = key.map { "\($0).revoke.\(info.table).\(from / Self.recordsPerWrite)" }
                 if let partKey { try checkHeaderText("Idempotency-Key", partKey) }
-                parts.append((info, Array(ops[from..<min(from + Self.recordsPerWrite, ops.count)]), partKey))
+                let to = min(from + Self.recordsPerWrite, ops.count)
+                parts.append((info, Array(ops[from..<to]), Array(indexes[lower]![from..<to]), partKey))
             }
         }
         var result = RevokeResult(records: records.count)
@@ -270,7 +340,9 @@ public actor ConnectorClient {
                     ["sv": part.info.sv, "ops": .array(part.ops)],
                     WriteOptions(idempotencyKey: part.key, task: task))
             } catch {
-                throw partError(error, written: WriteResult(records: records.count), n: n, total: parts.count)
+                throw partError(
+                    error, written: WriteResult(records: records.count), n: n, total: parts.count,
+                    indexes: part.indexes)
             }
             if receipt.replayed {
                 result.replayed += part.ops.count
@@ -283,11 +355,12 @@ public actor ConnectorClient {
         return result
     }
 
-    private func prepare() async throws {
+    private func prepare() async throws -> InitResult {
         let schema = try declare()
         try await createIfMissing(schema)
-        try await loadTables(schema)
+        try await loadTables(schema, try await growIfNeeded(schema))
         initialized = true
+        return InitResult(pending: pending)
     }
 
     private func declare() throws -> DeclaredSchema {
@@ -301,8 +374,7 @@ public actor ConnectorClient {
 
     private func createIfMissing(_ schema: DeclaredSchema) async throws {
         if try await client.getSlot(schema.slot) != nil { return }
-        let receipt = try await client.submitDraft(
-            newSlotDocument(schema), WriteOptions(task: manifest.id))
+        let receipt = try await submit(newSlotDocument(schema))
         if receipt.outcome != "applied" {
             var details: [String: JSONValue] = ["draft": .string(receipt.draft)]
             if let outcome = receipt.outcome { details["outcome"] = .string(outcome) }
@@ -312,7 +384,72 @@ public actor ConnectorClient {
         }
     }
 
-    private func loadTables(_ schema: DeclaredSchema) async throws {
+    /// A schema draft; without labels when the service refuses them.
+    private func submit(_ document: JSONValue) async throws -> DraftReceipt {
+        do {
+            return try await client.submitDraft(document, WriteOptions(task: manifest.id))
+        } catch {
+            // The service itself keeps no labels (only connector-core does) and refuses the key: the
+            // draft is sent without them.
+            guard refusesLabels(error) else { throw error }
+            return try await client.submitDraft(withoutLabels(document), WriteOptions(task: manifest.id))
+        }
+    }
+
+    /// Adds the declared tables, and the declared optional fields of its tables, that the slot
+    /// lacks, in one draft on its current schema. Anything else that differs is `schema_mismatch`,
+    /// before anything is sent. Not sent again while a draft this instance sent waits for the user.
+    /// The slot as last read, when no draft was applied since: what `loadTables` takes.
+    private func growIfNeeded(_ schema: DeclaredSchema) async throws -> Difference? {
+        var attempt = 1
+        while true {
+            defer { attempt += 1 }
+            let diff = try await compare(schema)
+            if !diff.problems.isEmpty { throw mismatch(schema.slot, diff.problems) }
+            if diff.missingTables.isEmpty && diff.missingFields.isEmpty {
+                pending = nil
+                return diff
+            }
+            if pending != nil { return diff }
+            let (_, document) = try await client.getSchema(schema.slot)
+            let tables = (document["tables"]?.arrayValue ?? []).compactMap(\.objectValue)
+            var listed: [JSONValue] = []
+            for (_, info, fields) in diff.missingFields {
+                guard
+                    var table = tables.first(where: {
+                        $0["name"]?.stringValue.map(asciiLowercased) == asciiLowercased(info.table)
+                    }),
+                    let have = table["fields"]?.arrayValue
+                else {
+                    throw SaveslotError(
+                        "bad_reply", "the schema of the slot \(schema.slot) has no table \(info.table)")
+                }
+                table["fields"] = .array(have + fields.map(\.json))
+                listed.append(.object(table))
+            }
+            for t in diff.missingTables { listed.append(t.json) }
+            var draft = document
+            draft["tables"] = .array(listed)
+            let receipt: DraftReceipt
+            do {
+                receipt = try await submit(.object(draft))
+            } catch {
+                // Another draft changed the slot since it was read (another installation of the
+                // connector adding the same): read it again, and draft again on what it has now.
+                if attempt < draftAttempts && changedMeanwhile(error) { continue }
+                throw error
+            }
+            if receipt.outcome == "applied" { return nil }
+            pending = PendingDraft(
+                draft: receipt.draft,
+                tables: diff.missingFields.map(\.declared.name) + diff.missingTables.map(\.name))
+            return diff
+        }
+    }
+
+    /// How the slot differs from what `defineSchema` declares: what can be added (declared tables
+    /// it lacks, declared optional fields its tables lack) and what cannot (`problems`).
+    private func compare(_ schema: DeclaredSchema) async throws -> Difference {
         guard let slot = try await client.getSlot(schema.slot) else {
             throw SaveslotError(
                 "schema_mismatch", "the slot \(schema.slot) cannot be read",
@@ -321,18 +458,26 @@ public actor ConnectorClient {
         let have = Set(slot.tables.map { asciiLowercased($0.table) })
         let present = schema.tables.filter { have.contains(asciiLowercased($0.name)) }
         let infos = try await client.getTables(schema.slot, present.map(\.name))
+        var missingTables: [TableDefinition] = []
+        var missingFields: [(declared: TableDefinition, info: TableInfo, fields: [FieldDefinition])] = []
         var problems: [JSONValue] = []
         for declared in schema.tables {
             guard let info = infos.first(where: { asciiLowercased($0.table) == asciiLowercased(declared.name) })
             else {
-                problems.append(["table": .string(declared.name), "missing": true])
+                missingTables.append(declared)
                 continue
             }
             let fields = Set(info.fields.map(asciiLowercased))
-            let missing = declared.fields.map(\.name).filter { !fields.contains(asciiLowercased($0)) }
-            if !missing.isEmpty {
-                problems.append(["table": .string(declared.name), "missingFields": .array(missing.map(JSONValue.string))])
+            let missing = declared.fields.filter { !fields.contains(asciiLowercased($0.name)) }
+            let required = missing.filter { $0.required == true }.map(\.name)
+            if !required.isEmpty {
+                problems.append([
+                    "table": .string(declared.name), "missingFields": .array(required.map(JSONValue.string)),
+                    "required": true,
+                ])
             }
+            let optional = missing.filter { $0.required != true }
+            if !optional.isEmpty { missingFields.append((declared, info, optional)) }
             if !sameFields(declared.externalKey, info.externalKey) {
                 let list = { (l: [String]?) in l.map { JSONValue.array($0.map(JSONValue.string)) } ?? nil }
                 problems.append([
@@ -341,25 +486,75 @@ public actor ConnectorClient {
                 ])
             }
         }
-        if !problems.isEmpty {
-            throw SaveslotError(
-                "schema_mismatch",
-                "the slot \(schema.slot) lacks tables or fields defineSchema declares, or has another "
-                    + "source key; this version cannot change an existing slot: declare what the slot has, "
-                    + "or write to a new slot",
-                details: ["tables": .array(problems)])
+        return Difference(
+            infos: infos, missingTables: missingTables, missingFields: missingFields, problems: problems)
+    }
+
+    /// Takes the slot's tables (`read`, or read now), once nothing that cannot wait differs.
+    private func loadTables(_ schema: DeclaredSchema, _ read: Difference?) async throws {
+        let diff: Difference
+        if let read { diff = read } else { diff = try await compare(schema) }
+        let waiting = Set((pending?.tables ?? []).map(asciiLowercased))
+        var problems = diff.problems
+        for t in diff.missingTables where !waiting.contains(asciiLowercased(t.name)) {
+            problems.append(["table": .string(t.name), "missing": true])
         }
+        for (declared, _, fields) in diff.missingFields where !waiting.contains(asciiLowercased(declared.name)) {
+            problems.append([
+                "table": .string(declared.name),
+                "missingFields": .array(fields.map { .string($0.name) }),
+            ])
+        }
+        if !problems.isEmpty { throw mismatch(schema.slot, problems) }
         tables = [:]
-        for info in infos { tables[asciiLowercased(info.table)] = info }
+        for info in diff.infos { tables[asciiLowercased(info.table)] = info }
         keys = [:]
         for declared in schema.tables {
             if let key = declared.externalKey { keys[asciiLowercased(declared.name)] = key }
         }
     }
 
+    /// `schema_pending` for a table a draft waiting for the user adds, or adds fields to.
+    private func checkNotWaiting(_ table: String) throws {
+        guard let pending else { return }
+        if !pending.tables.contains(where: { asciiLowercased($0) == asciiLowercased(table) }) { return }
+        throw SaveslotError(
+            "schema_pending",
+            "the table \(table) is not written to until the draft adding to it is confirmed: call initialize() again to find out",
+            details: ["draft": .string(pending.draft), "table": .string(table)])
+    }
+
     private func ready() throws {
         if !initialized { throw SaveslotError("not_initialized", "call initialize() first") }
     }
+}
+
+/// `schema_mismatch`: what the slot lacks or has otherwise, that `initialize()` does not add.
+private func mismatch(_ slot: String, _ problems: [JSONValue]) -> SaveslotError {
+    SaveslotError(
+        "schema_mismatch",
+        "the slot \(slot) lacks tables or fields defineSchema declares that cannot be added (a required "
+            + "field), or has another source key: only new tables and new optional fields are added to an "
+            + "existing slot; declare what the slot has, or write to a new slot",
+        details: ["tables": .array(problems)])
+}
+
+/// A draft refused because the slot changed since it was read, or already has what it adds.
+private func changedMeanwhile(_ error: any Error) -> Bool {
+    guard let e = error as? SaveslotError else { return false }
+    if e.code == "draft_outdated" { return true }
+    return e.code == "invalid_argument" && e.details?["reason"] == "no_change"
+}
+
+/// A refusal of a draft for its `labels`: a service that does not take the key.
+private func refusesLabels(_ error: any Error) -> Bool {
+    guard let e = error as? SaveslotError, e.code == "invalid_argument" else { return false }
+    // An unknown key, not a label refused for its value: a service that keeps labels and refuses
+    // one is told as it is, rather than all of them dropped.
+    guard e.details?["reason"] == "malformed", let param = e.details?["param"]?.stringValue else {
+        return false
+    }
+    return param == "labels" || param.hasSuffix("/labels")
 }
 
 /// The outcomes of writes by source key this SDK counts.
@@ -413,20 +608,60 @@ private func keyOf(_ fields: [String: JSONValue], _ key: [String], table: String
     return String(decoding: try JSONValue.array(values).jsonData(), as: UTF8.self)
 }
 
-/// An error from part `n` of a write, with what the call had applied before it. A part the
-/// service refused because its key was used with other records is `key_reused`.
-private func partError(_ e: any Error, written: WriteResult, n: Int, total: Int) -> any Error {
+/// The ops a refusal from the service names, by their index in the write (`ops/<i>` in `param`
+/// or in a detail's `path`, a detail's `op`, the `ops` of `duplicate_external_key`).
+private func namedOps(_ error: [String: JSONValue]?) -> [Int] {
+    guard let error else { return [] }
+    var found: [Int] = []
+    func fromPath(_ p: JSONValue?) {
+        guard let p = p?.stringValue, let m = try? /^ops\/(\d+)(?:\/|$)/.firstMatch(in: p),
+            let i = Int(m.1)
+        else { return }
+        found.append(i)
+    }
+    func fromIndex(_ i: JSONValue?) {
+        // As `Number.isSafeInteger`: a whole number, 2.0 included.
+        switch i {
+        case let .int(n)? where n >= 0: found.append(n)
+        case let .double(d)? where d >= 0 && d == d.rounded() && d <= 9_007_199_254_740_991:
+            found.append(Int(d))
+        default: break
+        }
+    }
+    fromPath(error["param"])
+    for i in error["ops"]?.arrayValue ?? [] { fromIndex(i) }
+    for d in error["details"]?.arrayValue ?? [] {
+        guard d.objectValue != nil else { continue }
+        fromIndex(d["op"])
+        fromPath(d["path"])
+    }
+    return found
+}
+
+/// An error from part `n` of a write, with what the call had applied before it, and the records
+/// (by their index in the call, from `indexes`) whose ops the refusal names. A part the service
+/// refused because its key was used with other records is `key_reused`.
+private func partError(_ e: any Error, written: WriteResult, n: Int, total: Int, indexes: [Int])
+    -> any Error
+{
     guard let e = e as? SaveslotError else { return e }
+    let records = Array(Set(namedOps(e.details).filter { $0 < indexes.count }.map { indexes[$0] })).sorted()
+    let named = records.isEmpty ? nil : records
     if e.code == "invalid_argument" && e.details?["reason"] == "idempotency_key_reuse" {
         return SaveslotError(
             "key_reused",
             "this key was used before with other records: write \(n + 1) of \(total) was refused, "
                 + "the \(n) before it are applied; retry with the records first sent under this key, in "
                 + "the same order, or write the rest under a new key",
-            status: e.status, details: e.details, written: written, cause: e)
+            status: e.status, details: e.details, written: written, cause: e, records: named)
     }
+    let which =
+        records.isEmpty
+        ? ""
+        : " (write \(n + 1) of \(total); record\(records.count == 1 ? "" : "s") \(records.map(String.init).joined(separator: ", ")))"
     return SaveslotError(
-        e.code, e.message, status: e.status, details: e.details, written: written, cause: e.cause ?? e)
+        e.code, e.message + which, status: e.status, details: e.details, written: written,
+        cause: e.cause ?? e, records: named)
 }
 
 /// Sets up a `ConnectorClient`. Each setter returns the builder, so calls can be chained.
