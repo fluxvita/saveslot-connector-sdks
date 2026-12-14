@@ -7,6 +7,8 @@ import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   distTagOf,
+  EMBEDDED_VERSIONS,
+  embeddedVersionProblems,
   ignoredFor,
   isPackage,
   PACKAGES,
@@ -17,6 +19,7 @@ import {
   SMOKE_PROJECT,
   tagOf,
   tarballProblems,
+  withVersion,
   workspace,
 } from "./release.ts";
 
@@ -258,6 +261,45 @@ describe("a packed package", () => {
     expect(tarballProblems("cli", entries, { ...cli, bin: undefined }, expected)).toEqual([
       "the CLI's package.json has no bin",
     ]);
+  });
+});
+
+describe("the version a package's sources carry", () => {
+  it("is its package.json's in every package of the repository", () => {
+    const packages = workspace(REPO);
+    for (const key of PACKAGES) {
+      expect(
+        embeddedVersionProblems(key, packages[key].version, (file) => read(`${key}/${file}`)),
+      ).toEqual([]);
+    }
+  });
+
+  it("is reported when a file says another version, or none", () => {
+    const files: Record<string, string> = {
+      "lib/src/connector_client.dart": "const String sdkVersion = '0.0.1';\n",
+      "pubspec.yaml": "name: saveslot_connector\ndescription: x\n",
+    };
+    expect(embeddedVersionProblems("flutter", "0.1.0", (file) => files[file] ?? "")).toEqual([
+      "flutter/lib/src/connector_client.dart says 0.0.1, its package.json 0.1.0",
+      "flutter/pubspec.yaml has no version where one is expected",
+    ]);
+  });
+
+  it("is rewritten in place, the rest of the file left as it was", () => {
+    const [kotlin] = EMBEDDED_VERSIONS.android;
+    const pubspec = EMBEDDED_VERSIONS.flutter.find((v) => v.file === "pubspec.yaml");
+    if (kotlin === undefined || pubspec === undefined) throw new Error("no such pattern");
+    expect(
+      withVersion(
+        '  companion object {\n    const val SDK_VERSION = "0.0.1"\n',
+        kotlin.pattern,
+        "0.1.0",
+      ),
+    ).toBe('  companion object {\n    const val SDK_VERSION = "0.1.0"\n');
+    expect(withVersion("name: x\nversion: 0.0.1\nenvironment:\n", pubspec.pattern, "0.1.0")).toBe(
+      "name: x\nversion: 0.1.0\nenvironment:\n",
+    );
+    expect(() => withVersion("name: x\n", pubspec.pattern, "0.1.0")).toThrow();
   });
 });
 
