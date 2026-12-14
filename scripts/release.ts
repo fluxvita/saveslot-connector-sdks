@@ -4,8 +4,9 @@
 //
 // Usage:
 //   node scripts/release.ts version <package>        `changeset version` for that package only: its
-//                                                    version and changelog; the changesets of the
-//                                                    other packages are left for theirs
+//                                                    version and changelog, and the version its
+//                                                    sources carry (EMBEDDED_VERSIONS); the
+//                                                    changesets of the other packages are left
 //   node scripts/release.ts info <package>           the package's npm name, version, git tag,
 //                                                    directory and dist-tag, as `key=value` lines
 //   node scripts/release.ts pack <package> <dir>     packs the package into <dir> as npm will get
@@ -52,6 +53,60 @@ export function distTagOf(version: string): "latest" | "next" {
 /** The npm names `changeset version` leaves alone to version `key` only. */
 export function ignoredFor(names: Readonly<Record<PackageKey, string>>, key: PackageKey): string[] {
   return PACKAGES.filter((k) => k !== key).map((k) => names[k]);
+}
+
+/**
+ * Where a package writes its own version besides package.json, by file in its directory: the
+ * version an SDK sends in its User-Agent, and Flutter's pubspec. The second group of each pattern
+ * is the version. `version` rewrites them; `pack`, and a test on every pull request, refuse a
+ * package whose files say another version than its package.json.
+ */
+export const EMBEDDED_VERSIONS: Readonly<
+  Record<PackageKey, readonly { file: string; pattern: RegExp }[]>
+> = {
+  cli: [],
+  android: [
+    {
+      file: "sdk/src/main/kotlin/com/fluxvita/saveslot/connector/ConnectorClient.kt",
+      pattern: /(const val SDK_VERSION = ")([^"]*)(")/,
+    },
+  ],
+  ios: [
+    {
+      file: "Sources/SaveslotConnector/ConnectorClient.swift",
+      pattern: /(public static let sdkVersion = ")([^"]*)(")/,
+    },
+  ],
+  flutter: [
+    { file: "lib/src/connector_client.dart", pattern: /(const String sdkVersion = ')([^']*)(')/ },
+    { file: "pubspec.yaml", pattern: /^(version: )(\S+)()$/m },
+  ],
+  "react-native": [],
+};
+
+/** Each file of `key` that does not say `version`, one line each; `read` takes a file's path. */
+export function embeddedVersionProblems(
+  key: PackageKey,
+  version: string,
+  read: (file: string) => string,
+): string[] {
+  const problems: string[] = [];
+  for (const { file, pattern } of EMBEDDED_VERSIONS[key]) {
+    const found = pattern.exec(read(file))?.[2];
+    if (found === undefined) problems.push(`${key}/${file} has no version where one is expected`);
+    else if (found !== version)
+      problems.push(`${key}/${file} says ${found}, its package.json ${version}`);
+  }
+  return problems;
+}
+
+/** `text` with the version `pattern` finds set to `version`. */
+export function withVersion(text: string, pattern: RegExp, version: string): string {
+  if (!pattern.test(text)) throw new Error(`no version matching ${pattern} to rewrite`);
+  return text.replace(
+    pattern,
+    (_, before: string, _old: string, after: string) => `${before}${version}${after}`,
+  );
 }
 
 /** The files every package ships at its root, besides package.json. */
@@ -311,6 +366,10 @@ function version(root: string, key: PackageKey): void {
     args.push("--ignore", name);
   run("pnpm", args, root, process.env, true);
   const p = workspace(root)[key];
+  for (const { file, pattern } of EMBEDDED_VERSIONS[key]) {
+    const path = join(root, p.dir, file);
+    writeFileSync(path, withVersion(readFileSync(path, "utf8"), pattern, p.version));
+  }
   console.log(
     `${p.name} is at ${p.version}: open the pull request "chore(release): ${key} ${p.version}"`,
   );
@@ -347,6 +406,13 @@ function cleanNpmEnv(tmp: string): NodeJS.ProcessEnv {
 
 function pack(root: string, key: PackageKey, dest: string): number {
   const p = workspace(root)[key];
+  const stale = embeddedVersionProblems(key, p.version, (file) =>
+    readFileSync(join(root, p.dir, file), "utf8"),
+  );
+  if (stale.length > 0) {
+    for (const problem of stale) console.error(problem);
+    return 1;
+  }
   const out = resolve(root, dest);
   mkdirSync(out, { recursive: true });
   const tmp = mkdtempSync(join(tmpdir(), `saveslot-sdks-${key}-pack-`));
