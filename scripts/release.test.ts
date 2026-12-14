@@ -155,7 +155,7 @@ describe("a packed package", () => {
     ]);
   });
 
-  it("reports build output, local settings and credentials, but not the React Native debug keystore", () => {
+  it("reports build output, local settings, credentials and service files, but not the React Native debug keystore", () => {
     expect(
       tarballProblems(
         "android",
@@ -169,6 +169,10 @@ describe("a packed package", () => {
           "package/example/android/app/debug.keystore",
           "package/App/Demo.xcodeproj/xcuserdata/a.xcuserdatad/x.plist",
           "package/.env",
+          "package/android/key.properties",
+          "package/app/google-services.json",
+          "package/App/GoogleService-Info.plist",
+          "package/certs/signing.pem",
           "package/app/src/main/build.gradle",
         ],
         MANIFEST,
@@ -177,7 +181,11 @@ describe("a packed package", () => {
     ).toEqual([
       "the tarball holds .env",
       "the tarball holds App/Demo.xcodeproj/xcuserdata/a.xcuserdatad/x.plist",
+      "the tarball holds App/GoogleService-Info.plist",
+      "the tarball holds android/key.properties",
       "the tarball holds app/build/outputs/app.apk",
+      "the tarball holds app/google-services.json",
+      "the tarball holds certs/signing.pem",
       "the tarball holds example/.dart_tool/package_config.json",
       "the tarball holds example/android/app/release.keystore",
       "the tarball holds example/pubspec.lock",

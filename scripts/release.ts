@@ -64,7 +64,7 @@ export const ROOT_FILES = ["README.md", "LICENSE", "NOTICE"] as const;
 const NOT_SHIPPED_DIRS =
   /(^|\/)(build|\.dart_tool|\.gradle|\.kotlin|\.cxx|\.idea|node_modules|Pods|DerivedData|xcuserdata|\.build|\.swiftpm|ephemeral)\//;
 const NOT_SHIPPED_FILES =
-  /(^|\/)(local\.properties|pubspec\.lock|\.flutter-plugins[^/]*|\.DS_Store|\.env(\.[^/]*)?|\.npmrc|[^/]*\.(tgz|iml|jks|keystore|p12|p8|mobileprovision|xcuserstate|tsbuildinfo))$/;
+  /(^|\/)(local\.properties|key\.properties|google-services\.json|GoogleService-Info\.plist|pubspec\.lock|\.flutter-plugins[^/]*|\.DS_Store|\.env(\.[^/]*)?|\.npmrc|[^/]*\.(tgz|iml|jks|keystore|p12|p8|pem|mobileprovision|xcuserstate|tsbuildinfo))$/;
 
 /**
  * What is wrong with a packed package, one line each. `entries` are the tarball's paths
