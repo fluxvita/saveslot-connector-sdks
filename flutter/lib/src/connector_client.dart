@@ -199,10 +199,10 @@ class ConnectorClient {
   /// Writes records grouped by table, at most [recordsPerWrite] to a write. Before sending
   /// anything, throws `unknown_table` for a table `defineSchema` did not declare, or
   /// `invalid_argument` for a key, task or record that cannot be sent (a record with a value JSON
-  /// cannot carry; a record of a table with a source key that lacks a key field or has it null;
-  /// two records of one table with the same source key). Once sending has started, an error
-  /// carries `written`: what this call had applied before it (`key_reused` when the service
-  /// refused a part because its key was used with other records).
+  /// cannot carry, such as NaN or an infinity; a record of a table with a source key that lacks a
+  /// key field or has it null; two records of one table with the same source key). Once sending
+  /// has started, an error carries `written`: what this call had applied before it (`key_reused`
+  /// when the service refused a part because its key was used with other records).
   ///
   /// A record of a table without a source key is a new row: writing it again adds it again, unless
   /// the call is repeated with the same [key] within 24 hours. A record of a table with a source
@@ -229,7 +229,7 @@ class ConnectorClient {
       if (info == null) {
         throw SaveslotException('unknown_table', 'the connector did not declare a table $name');
       }
-      final fields = _fieldsJson(record.fields(), name, index);
+      final fields = _fieldsJson(record.fields(), name, index, finite: true);
       final key = _keys[name.toLowerCase()];
       if (key != null) {
         final seen = seenKeys[info] ??= {};
@@ -702,10 +702,17 @@ class _NotJson implements Exception {
 }
 
 /// A record's fields as JSON values, or `invalid_argument` naming the record (its table and
-/// index). A number that is not finite is `null`, as JSON has no such number.
-Map<String, Object?> _fieldsJson(Map<String, Object?> fields, String table, int index) {
+/// index). JSON has no number that is not finite (NaN, an infinity): with [finite], as for a record
+/// to write, such a number is refused too; without, as for a revoke's key fields, it is `null`, as
+/// connector-ts sends it.
+Map<String, Object?> _fieldsJson(
+  Map<String, Object?> fields,
+  String table,
+  int index, {
+  bool finite = false,
+}) {
   try {
-    return _json(fields, Set.identity())! as Map<String, Object?>;
+    return _json(fields, finite, Set.identity())! as Map<String, Object?>;
   } on _NotJson catch (e) {
     throw SaveslotException(
       'invalid_argument',
@@ -716,12 +723,15 @@ Map<String, Object?> _fieldsJson(Map<String, Object?> fields, String table, int 
   }
 }
 
-Object? _json(Object? value, Set<Object> open) {
+Object? _json(Object? value, bool finite, Set<Object> open) {
   switch (value) {
-    case null || String() || bool() || int():
+    case null || String() || bool():
       return value;
-    case double():
-      return value.isFinite ? value : null;
+    // `num`, not `int` and `double`: on the web an infinity is an `int` too.
+    case num():
+      if (value.isFinite) return value;
+      if (finite) throw _NotJson('$value is not a JSON number');
+      return null;
     case Map<Object?, Object?>():
     case Iterable<Object?>():
       if (!open.add(value)) throw const _NotJson('a value contains itself');
@@ -730,11 +740,11 @@ Object? _json(Object? value, Set<Object> open) {
           final out = <String, Object?>{};
           for (final MapEntry(:key, :value) in value.entries) {
             if (key is! String) throw const _NotJson('a map key is not text');
-            out[key] = _json(value, open);
+            out[key] = _json(value, finite, open);
           }
           return out;
         }
-        return [for (final v in value as Iterable<Object?>) _json(v, open)];
+        return [for (final v in value as Iterable<Object?>) _json(v, finite, open)];
       } finally {
         open.remove(value);
       }

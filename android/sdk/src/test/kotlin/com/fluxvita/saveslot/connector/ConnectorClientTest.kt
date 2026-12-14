@@ -844,6 +844,24 @@ class ConnectorClientTest {
     }
 
     @Test
+    fun `refuses a record holding NaN or an infinity before sending anything, naming it`() {
+        val service = FakeService(mailState())
+        val sdk = base(service).build()
+        runBlocking { sdk.init() }
+        val values: List<Any> =
+            listOf(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Float.NaN, Float.POSITIVE_INFINITY)
+        for (value in values) {
+            for (bad in listOf(mapOf("n" to value), mapOf("l" to listOf(1, value)), mapOf("m" to mapOf("value" to value)))) {
+                val error = caught { sdk.write(listOf(Note("fine"), Note("bad", bad)), key = "k") }
+                assertEquals("invalid_argument", error?.code)
+                assertEquals(null, error?.status)
+                assertEquals(mapOf("table" to "notes", "record" to 1), error?.details)
+            }
+        }
+        assertEquals(0, service.posts().size)
+    }
+
+    @Test
     fun `tells other records under a key already used apart, with what had been applied`() {
         val service = FakeService(mailState())
         val sdk = base(service).build()

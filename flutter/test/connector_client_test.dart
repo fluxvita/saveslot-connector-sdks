@@ -1121,6 +1121,29 @@ void main() {
       expect(service.posts(), isEmpty);
     });
 
+    test('refuses a record holding NaN or an infinity before sending anything, naming it', () async {
+      final service = FakeService(mailState());
+      final sdk = base(service).build();
+      await sdk.init();
+      for (final value in [double.nan, double.infinity, double.negativeInfinity]) {
+        for (final bad in <Map<String, Object?>>[
+          {'n': value},
+          {
+            'l': [1, value],
+          },
+          {
+            'm': {'value': value},
+          },
+        ]) {
+          final error = await caught(() => sdk.write([Note('fine'), Note('bad', bad)], key: 'k'));
+          expect(error?.code, 'invalid_argument');
+          expect(error?.status, isNull);
+          expect(error?.details, {'table': 'notes', 'record': 1});
+        }
+      }
+      expect(service.posts(), isEmpty);
+    });
+
     test(
       'tells other records under a key already used apart, with what had been applied',
       () async {
