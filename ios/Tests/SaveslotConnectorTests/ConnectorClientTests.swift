@@ -615,7 +615,7 @@ private func notes(_ n: Int, _ prefix: String = "note") -> [any SlotRecord] {
         let sdk = try base(FakeService(nil, draftOutcome: "pending")).build()
         let error = await caught { try await sdk.initialize() }
         #expect(error?.code == "schema_pending")
-        #expect(error?.details == ["draft": "dr_1", "outcome": "pending"])
+        #expect(error?.details == ["draft": "dr_1"])
         #expect(await sdk.initialized == false)
     }
 
@@ -843,6 +843,28 @@ private func notes(_ n: Int, _ prefix: String = "note") -> [any SlotRecord] {
         #expect(service.posts().isEmpty)
     }
 
+    @Test func refusesARecordWithOnlyItsKeyFieldsNamingItSendingNothing() async throws {
+        struct KeyOnly: SlotRecord {
+            var extra: [String: JSONValue] = [:]
+            func table() -> String { "rides" }
+            func fields() -> [String: JSONValue] {
+                (["origin": "app", "ride_id": "r-9"] as [String: JSONValue]).merging(extra) { _, new in new }
+            }
+        }
+        let service = FakeService(ridesState())
+        let sdk = try base(service, provider: MailProvider(tables: [rides, notes])).build()
+        try await sdk.initialize()
+        let error = await caught { _ = try await sdk.write([Ride(id: "r-1", fare: 1), Note(text: "n"), KeyOnly()]) }
+        #expect(error?.code == "invalid_argument")
+        #expect(error?.status == nil)
+        #expect(error?.details == ["table": "rides", "record": 2])
+        #expect(error?.message
+            == "record 2 (table rides) has only its source key fields: give at least one other field to write")
+        #expect(service.posts().isEmpty)
+        // A field set to null is a value to write.
+        #expect(try await sdk.write([KeyOnly(extra: ["fare": nil])]) == WriteResult(records: 1, created: 1))
+    }
+
     @Test func namesTheCallersRecordWhenTheServiceRefusesAnOpOfALaterPart() async throws {
         let service = FakeService(ridesState(), invalid: -1)
         let sdk = try base(service, provider: MailProvider(tables: [rides, notes])).build()
@@ -1035,31 +1057,51 @@ private func notes(_ n: Int, _ prefix: String = "note") -> [any SlotRecord] {
         #expect(try await sdk.write([Note(text: "a")]) == WriteResult(records: 1, created: 1))
     }
 
-    @Test func bySourceKeyCountedFromTheOpsWithoutASummaryUnknownCountsAndOutcomesCountAsNone() async throws {
-        let keyedNotes = TableDefinition(
-            name: "notes", description: "Notes keyed by their ID", time: .none,
-            fields: [FieldDefinition("text", .text, "The note")], externalKey: ["text"])
-        let state = SlotState(sv: 1, tables: [FakeTable(table: "notes", fields: ["text"], externalKey: ["text"])])
-        let noSummary = FakeService(state, changes: ["/v1/writes": { body in
+    @Test func anAnswerToAWriteBySourceKeyWithoutExternalKeySummaryIsABadReply() async throws {
+        let stripped = FakeService(ridesState(), changes: ["/v1/writes": { body in
             var o = body.objectValue!
             o["external_key_summary"] = nil
-            o["ops"] = [["outcome": "created"], ["outcome": "merged_elsewhere"], ["outcome": "unchanged"]]
             return .object(o)
         }])
-        let a = try base(noSummary, provider: MailProvider(tables: [keyedNotes])).build()
-        try await a.initialize()
-        let r = try await a.write([Note(text: "x"), Note(text: "y"), Note(text: "z")])
-        #expect(r == WriteResult(records: 3, created: 1, unchanged: 1))
+        let sdk = try base(stripped, provider: MailProvider(tables: [rides, notes])).build()
+        try await sdk.initialize()
+        let error = await caught { _ = try await sdk.write([Ride(id: "r-1", fare: 1)]) }
+        #expect(error?.code == "bad_reply")
+        #expect(error?.message.hasPrefix("the write answer has no external_key_summary") == true)
+        #expect(await caught { _ = try await sdk.revoke([Ride(id: "r-1", fare: 0)]) }?.code == "bad_reply")
+        // A table without a source key needs none.
+        #expect(try await sdk.write([Note(text: "n")]) == WriteResult(records: 1, created: 1))
+    }
 
-        ConnectorClient.reset()
-        let oddSummary = FakeService(state, changes: ["/v1/writes": { body in
+    @Test(arguments: [
+        ["created": 1, "updated": 0, "pending": 0, "skipped": 0],
+        ["created": "1", "updated": 0, "unchanged": 0, "pending": 0, "skipped": 0],
+        ["created": 1.5, "updated": 0, "unchanged": 0, "pending": 0, "skipped": 0],
+        ["created": -1, "updated": 0, "unchanged": 0, "pending": 0, "skipped": 0],
+    ] as [JSONValue])
+    func aSummaryWithoutOneOfItsCountsOrWithOneNotAWholeNumberIsABadReply(summary: JSONValue) async throws {
+        let service = FakeService(ridesState(), changes: ["/v1/writes": { body in
             var o = body.objectValue!
-            o["external_key_summary"] = ["created": "1", "updated": 2, "moved": 1]
+            o["external_key_summary"] = summary
             return .object(o)
         }])
-        let b = try base(oddSummary, provider: MailProvider(tables: [keyedNotes])).build()
-        try await b.initialize()
-        #expect(try await b.write([Note(text: "x"), Note(text: "y")]) == WriteResult(records: 2, updated: 2))
+        let sdk = try base(service, provider: MailProvider(tables: [rides, notes])).build()
+        try await sdk.initialize()
+        #expect(await caught { _ = try await sdk.write([Ride(id: "r-1", fare: 1)]) }?.code == "bad_reply")
+    }
+
+    @Test func aSummaryWithACountItDoesNotKnowWriteGoesOnCountingTheOthers() async throws {
+        let service = FakeService(ridesState(), changes: ["/v1/writes": { body in
+            var o = body.objectValue!
+            o["external_key_summary"] = [
+                "created": 1, "updated": 1, "unchanged": 0, "pending": 0, "skipped": 0, "moved": 1,
+            ]
+            return .object(o)
+        }])
+        let sdk = try base(service, provider: MailProvider(tables: [rides, notes])).build()
+        try await sdk.initialize()
+        let r = try await sdk.write([Ride(id: "r-1", fare: 1), Ride(id: "r-2", fare: 2), Ride(id: "r-3", fare: 3)])
+        #expect(r == WriteResult(records: 3, created: 1, updated: 1))
     }
 
     @Test func aCatalogWithoutSlotIdTimezoneOrKindAndWithFieldsItDoesNotKnowInitializeGoesOn() async throws {
@@ -1093,15 +1135,31 @@ private func notes(_ n: Int, _ prefix: String = "note") -> [any SlotRecord] {
         #expect(await sdk.initialized)
     }
 
-    @Test func aDraftOutcomeItDoesNotKnowIsNotTakenForAppliedSchemaPendingNamingIt() async throws {
-        let service = FakeService(nil, draftOutcome: "pending", changes: ["/v1/drafts": { body in
+    @Test(arguments: ["queued", nil] as [JSONValue])
+    func aDraftAnswerWhoseOutcomeIsNeitherAppliedNorPendingIsABadReply(outcome: JSONValue) async throws {
+        let service = FakeService(nil, changes: ["/v1/drafts": { body in
+            var o = body.objectValue!
+            o["outcome"] = outcome
+            return .object(o)
+        }])
+        let error = await caught { try await base(service).build().initialize() }
+        #expect(error?.code == "bad_reply")
+        #expect(error?.message == "the draft answer has no draft or outcome")
+    }
+
+    @Test func aDraftAddingToTheSlotWithAnOutcomeItDoesNotKnowIsABadReplyNotAWaitingDraft() async throws {
+        let state = SlotState(sv: 3, tables: [
+            FakeTable(table: "messages", fields: ["message_id", "received_at", "subject"]),
+        ])
+        let service = FakeService(state, changes: ["/v1/drafts": { body in
             var o = body.objectValue!
             o["outcome"] = "queued"
             return .object(o)
         }])
-        let error = await caught { try await base(service).build().initialize() }
-        #expect(error?.code == "schema_pending")
-        #expect(error?.details == ["draft": "dr_1", "outcome": "queued"])
+        let sdk = try base(service).build()
+        #expect(await caught { try await sdk.initialize() }?.code == "bad_reply")
+        #expect(await sdk.pending == nil)
+        #expect(await sdk.initialized == false)
     }
 }
 

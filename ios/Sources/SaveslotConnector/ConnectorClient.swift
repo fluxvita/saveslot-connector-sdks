@@ -165,9 +165,10 @@ public actor ConnectorClient {
     /// anything, throws `unknown_table` for a table `defineSchema` did not declare, or
     /// `invalid_argument` for a key, task or record that cannot be sent (a record with a number JSON
     /// cannot carry, NaN or an infinity; a record of a table with a source key that lacks a key
-    /// field or has it null; two records of one table with the same source key). Once sending has
-    /// started, an error carries `written`: what this call had applied before it (`key_reused` when
-    /// the service refused a part because its key was used with other records).
+    /// field or has it null, or that has only its key fields; two records of one table with the
+    /// same source key). Once sending has started, an error carries `written`: what this call had
+    /// applied before it (`key_reused` when the service refused a part because its key was used
+    /// with other records).
     ///
     /// `key` names this write: the same records written again under the same key within 24 hours
     /// are applied once, and come back counted in `replayed`. Each part sends
@@ -202,6 +203,7 @@ public actor ConnectorClient {
             try checkFinite(fields, table: name, index: index)
             if let key = keys[lower] {
                 let id = try keyOf(fields, key, table: name, index: index)
+                try checkHasValueBesidesKey(fields, key, table: name, index: index)
                 if let first = seenKeys[lower]?[id] {
                     throw SaveslotError(
                         "invalid_argument",
@@ -377,11 +379,9 @@ public actor ConnectorClient {
         if try await client.getSlot(schema.slot) != nil { return }
         let receipt = try await submit(newSlotDocument(schema))
         if receipt.outcome != "applied" {
-            var details: [String: JSONValue] = ["draft": .string(receipt.draft)]
-            if let outcome = receipt.outcome { details["outcome"] = .string(outcome) }
             throw SaveslotError(
                 "schema_pending", "creating the slot \(schema.slot) waits for the user's confirmation",
-                details: details)
+                details: ["draft": .string(receipt.draft)])
         }
     }
 
@@ -558,29 +558,16 @@ private func refusesLabels(_ error: any Error) -> Bool {
     return param == "labels" || param.hasSuffix("/labels")
 }
 
-/// The outcomes of writes by source key this SDK counts.
-private let outcomeNames = ["created", "updated", "unchanged", "pending", "skipped"]
-
-/// How a write's ops by source key ended: from `external_key_summary`, or, without it, from each
-/// op's `outcome`. A count that is not a whole number is 0, an outcome this SDK does not know is
-/// counted in none: a later service that adds an outcome does not make `write` fail.
+/// How a write's ops by source key ended: `external_key_summary`, which `SaveslotClient.write`
+/// checked has the five counts.
 private func keyedOutcomes(_ receipt: WriteReceipt) -> [String: Int] {
-    var counts = Dictionary(uniqueKeysWithValues: outcomeNames.map { ($0, 0) })
-    if let summary = receipt.summary {
-        for o in outcomeNames {
-            if case let .int(n)? = summary[o], n > 0 { counts[o] = n }
-        }
-        return counts
-    }
-    for case let .string(o)? in receipt.outcomes where counts[o] != nil { counts[o]! += 1 }
-    return counts
+    Dictionary(uniqueKeysWithValues: summaryCounts.map { ($0, countOf(receipt.summary?[$0]) ?? 0) })
 }
 
 /// How many of a write's revokes by source key took a record away: `external_key_summary.revoked`.
-/// Absent, or not a whole number, is 0, as in `keyedOutcomes`.
+/// Absent, or not a count, is 0.
 private func revokedCount(_ receipt: WriteReceipt) -> Int {
-    if case let .int(n)? = receipt.summary?["revoked"], n > 0 { return n }
-    return 0
+    countOf(receipt.summary?["revoked"]) ?? 0
 }
 
 /// Whether two lists name the same fields, regardless of order and ASCII case; nil is none.
@@ -627,6 +614,20 @@ private func keyOf(_ fields: [String: JSONValue], _ key: [String], table: String
         return value
     }
     return String(decoding: try JSONValue.array(values).jsonData(), as: UTF8.self)
+}
+
+/// A record of a table with a source key must have a field to write besides its key fields: its op
+/// would have an empty `set`, which the service refuses (`invalid_argument`, `malformed`) after the
+/// parts before it have taken effect. A field whose value is null is a value to write.
+private func checkHasValueBesidesKey(
+    _ fields: [String: JSONValue], _ key: [String], table: String, index: Int
+) throws {
+    if fields.keys.contains(where: { !key.contains($0) }) { return }
+    throw SaveslotError(
+        "invalid_argument",
+        "record \(index) (table \(table)) has only its source key fields: give at least one other "
+            + "field to write",
+        details: ["table": .string(table), "record": .int(index)])
 }
 
 /// The ops a refusal from the service names, by their index in the write (`ops/<i>` in `param`

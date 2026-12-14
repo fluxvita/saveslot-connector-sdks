@@ -718,7 +718,7 @@ class ConnectorClientTest {
         val sdk = base(FakeService(null, draftOutcome = "pending")).build()
         val error = caught { sdk.init() }
         assertEquals("schema_pending", error?.code)
-        assertEquals(mapOf("draft" to "dr_1", "outcome" to "pending"), error?.details)
+        assertEquals(mapOf("draft" to "dr_1"), error?.details)
         assertFalse(sdk.initialized)
     }
 
@@ -992,6 +992,34 @@ class ConnectorClientTest {
     }
 
     @Test
+    fun `refuses a record with only its key fields, naming it, sending nothing`() {
+        val service = FakeService(ridesState())
+        val sdk = base(service, MailProvider(listOf(RIDES, NOTES))).build()
+        runBlocking { sdk.init() }
+
+        class KeyOnly(
+            extra: Map<String, Any?> = emptyMap(),
+        ) : SlotRecord() {
+            private val fields = linkedMapOf<String, Any?>("origin" to "app", "ride_id" to "r-9").apply { putAll(extra) }
+
+            override fun table() = "rides"
+
+            override fun fields() = fields
+        }
+        val error = caught { sdk.write(listOf(Ride("r-1", 1), Note("n"), KeyOnly())) }
+        assertEquals("invalid_argument", error?.code)
+        assertEquals(null, error?.status)
+        assertEquals(mapOf("table" to "rides", "record" to 2), error?.details)
+        assertEquals(
+            "record 2 (table rides) has only its source key fields: give at least one other field to write",
+            error?.message,
+        )
+        assertEquals(0, service.posts().size)
+        // A field set to null is a value to write.
+        assertEquals(WriteResult(records = 1, created = 1), runBlocking { sdk.write(listOf(KeyOnly(mapOf("fare" to null)))) })
+    }
+
+    @Test
     fun `names the caller's record when the service refuses an op of a later part`() {
         val service = FakeService(ridesState(), invalid = JsonPrimitive(-1))
         val sdk = base(service, MailProvider(listOf(RIDES, NOTES))).build()
@@ -1231,49 +1259,63 @@ class ConnectorClientTest {
     }
 
     @Test
-    fun `by source key - counted from the ops without a summary, counts not numbers and outcomes it does not know count as none`() {
-        val keyedNotes =
-            TableDefinition(
-                name = "notes",
-                description = "Notes keyed by their ID",
-                time = TableTime.None,
-                fields = listOf(FieldDefinition("text", FieldType.TEXT, "The note")),
-                externalKey = listOf("text"),
-            )
-        val state = SlotState(sv = 1, tables = listOf(FakeTable("notes", listOf("text"), listOf("text"))))
-        val noSummary =
+    fun `an answer to a write by source key without external_key_summary is a bad reply`() {
+        val stripped =
             FakeService(
-                state,
+                ridesState(),
+                changes = mapOf("/v1/writes" to { b -> JsonObject(b - "external_key_summary") }),
+            )
+        val sdk = base(stripped, MailProvider(listOf(RIDES, NOTES))).build()
+        runBlocking { sdk.init() }
+        val error = caught { sdk.write(listOf(Ride("r-1", 1))) }
+        assertEquals("bad_reply", error?.code)
+        assertTrue(error?.message.orEmpty().startsWith("the write answer has no external_key_summary"))
+        assertEquals("bad_reply", caught { sdk.revoke(listOf(Ride("r-1", 0))) }?.code)
+        // A table without a source key needs none.
+        assertEquals(WriteResult(records = 1, created = 1), runBlocking { sdk.write(listOf(Note("n"))) })
+    }
+
+    @Test
+    fun `a summary without one of its counts, or with one not a whole number, is a bad reply`() {
+        for (summary in listOf(
+            """{"created":1,"updated":0,"pending":0,"skipped":0}""",
+            """{"created":"1","updated":0,"unchanged":0,"pending":0,"skipped":0}""",
+            """{"created":1.5,"updated":0,"unchanged":0,"pending":0,"skipped":0}""",
+            """{"created":-1,"updated":0,"unchanged":0,"pending":0,"skipped":0}""",
+        )) {
+            ConnectorClient.reset()
+            val service =
+                FakeService(
+                    ridesState(),
+                    changes = mapOf("/v1/writes" to { b -> JsonObject(b + ("external_key_summary" to json(summary))) }),
+                )
+            val sdk = base(service, MailProvider(listOf(RIDES, NOTES))).build()
+            runBlocking { sdk.init() }
+            assertEquals(summary, "bad_reply", caught { sdk.write(listOf(Ride("r-1", 1))) }?.code)
+        }
+    }
+
+    @Test
+    fun `a summary with a count it does not know - write goes on, counting the others`() {
+        val service =
+            FakeService(
+                ridesState(),
                 changes =
                     mapOf(
                         "/v1/writes" to { b ->
                             JsonObject(
-                                b - "external_key_summary" +
-                                    ("ops" to json("""[{"outcome":"created"},{"outcome":"merged_elsewhere"},{"outcome":"unchanged"}]""")),
+                                b + ("external_key_summary" to json("""{"created":1,"updated":1,"unchanged":0,"pending":0,"skipped":0,"moved":1}""")),
                             )
                         },
                     ),
             )
-        val a = base(noSummary, MailProvider(listOf(keyedNotes))).build()
+        val sdk = base(service, MailProvider(listOf(RIDES, NOTES))).build()
         runBlocking {
-            a.init()
-            assertEquals(WriteResult(records = 3, created = 1, unchanged = 1), a.write(listOf(Note("x"), Note("y"), Note("z"))))
-        }
-        ConnectorClient.reset()
-        val oddSummary =
-            FakeService(
-                state,
-                changes =
-                    mapOf(
-                        "/v1/writes" to { b ->
-                            JsonObject(b + ("external_key_summary" to json("""{"created":"1","updated":2,"moved":1}""")))
-                        },
-                    ),
+            sdk.init()
+            assertEquals(
+                WriteResult(records = 3, created = 1, updated = 1),
+                sdk.write(listOf(Ride("r-1", 1), Ride("r-2", 2), Ride("r-3", 3))),
             )
-        val b = base(oddSummary, MailProvider(listOf(keyedNotes))).build()
-        runBlocking {
-            b.init()
-            assertEquals(WriteResult(records = 2, updated = 2), b.write(listOf(Note("x"), Note("y"))))
         }
     }
 
@@ -1308,16 +1350,28 @@ class ConnectorClientTest {
     }
 
     @Test
-    fun `a draft outcome it does not know is not taken for applied - schema_pending, naming it`() {
-        val service =
+    fun `a draft answer whose outcome is neither applied nor pending is a bad reply`() {
+        for (outcome in listOf(JsonPrimitive("queued"), JsonNull)) {
+            val service =
+                FakeService(
+                    null,
+                    changes = mapOf("/v1/drafts" to { b -> JsonObject(b + ("outcome" to outcome)) }),
+                )
+            val error = caught { base(service).build().init() }
+            assertEquals("bad_reply", error?.code)
+            assertEquals("the draft answer has no draft or outcome", error?.message)
+            ConnectorClient.reset()
+        }
+        // Adding to a slot: not taken for a draft waiting for the user.
+        val grow =
             FakeService(
-                null,
-                draftOutcome = "pending",
+                SlotState(sv = 3, tables = listOf(FakeTable("messages", listOf("message_id", "received_at", "subject")))),
                 changes = mapOf("/v1/drafts" to { b -> JsonObject(b + ("outcome" to JsonPrimitive("queued"))) }),
             )
-        val error = caught { base(service).build().init() }
-        assertEquals("schema_pending", error?.code)
-        assertEquals(mapOf("draft" to "dr_1", "outcome" to "queued"), error?.details)
+        val sdk = base(grow).build()
+        assertEquals("bad_reply", caught { sdk.init() }?.code)
+        assertEquals(null, sdk.pending)
+        assertFalse(sdk.initialized)
     }
 }
 

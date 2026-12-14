@@ -131,6 +131,36 @@ func askedTables(_ path: String) -> [String] {
         #expect(fake.http.seen[0].headers["x-task-id"] == "mail-sync")
     }
 
+    @Test func theFirstAnswerToAWriteWithOpsBySourceKeyNeedsExternalKeySummaryAReplayedOneDoesNot()
+        async throws
+    {
+        let keyed = object(
+            #"{"sv":2,"ops":[{"intent":"update","table":"mail.rides","external_key":{"ride_id":"r-1"},"set":{"fare":1}}]}"#)
+        let bare = try Fake({ _ in reply(200, saved) })
+        let error = await caught { _ = try await bare.client.write(keyed) }
+        #expect(error?.code == "bad_reply")
+        #expect(error?.message == "the write answer has no external_key_summary")
+        let summary = #""external_key_summary":{"created":1,"updated":0,"unchanged":0,"pending":0,"skipped":0}"#
+        let counted = try Fake({ _ in reply(200, String(saved.dropLast()) + ",\(summary)}") })
+        #expect(try await counted.client.write(keyed).summary?.count == 5)
+        let replayed = try Fake({ _ in reply(200, String(saved.dropLast()) + #","replayed":true}"#) })
+        #expect(try await replayed.client.write(keyed).replayed)
+    }
+
+    @Test(arguments: [#"{"draft":"dr_1"}"#, #"{"draft":"dr_1","outcome":"queued"}"#, #"{"outcome":"applied"}"#])
+    func aDraftAnswerNeedsADraftAndAnOutcomeThatIsAppliedOrPending(body: String) async throws {
+        let fake = try Fake({ _ in reply(200, body) })
+        let error = await caught { _ = try await fake.client.submitDraft(["slot": "mail"]) }
+        #expect(error?.code == "bad_reply")
+        #expect(error?.message == "the draft answer has no draft or outcome")
+    }
+
+    @Test(arguments: ["applied", "pending"])
+    func aDraftAnswerAppliedOrPendingIsRead(outcome: String) async throws {
+        let fake = try Fake({ _ in reply(200, #"{"draft":"dr_1","outcome":"\#(outcome)"}"#) })
+        #expect(try await fake.client.submitDraft(["slot": "mail"]).outcome == outcome)
+    }
+
     @Test func sendsATaskInAnyUnicodeAndRefusesAKeyItCannotSendBeforeSending() async throws {
         let fake = try Fake({ _ in reply(200, saved) })
         let empty = object(#"{"ops":[]}"#)

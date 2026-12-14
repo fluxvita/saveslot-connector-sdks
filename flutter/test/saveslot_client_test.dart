@@ -152,6 +152,67 @@ void main() {
   });
 
   test(
+    'the first answer to a write with ops by source key needs external_key_summary, a replayed '
+    'one does not',
+    () async {
+      final keyed = {
+        'sv': 2,
+        'ops': [
+          {
+            'intent': 'update',
+            'table': 'mail.rides',
+            'external_key': {'ride_id': 'r-1'},
+            'set': {'fare': 1},
+          },
+        ],
+      };
+      Map<String, Object?> answer(Map<String, Object?> extra) => {
+        ...jsonDecode(saved) as Map<String, Object?>,
+        ...extra,
+      };
+      final bare = Fake((_) => Reply(200, saved));
+      final error = await caught(() => bare.client.write(keyed));
+      expect(error?.code, 'bad_reply');
+      expect(error?.message, 'the write answer has no external_key_summary');
+      final counted = Fake(
+        (_) => Reply(
+          200,
+          jsonEncode(
+            answer({
+              'external_key_summary': {
+                'created': 1,
+                'updated': 0,
+                'unchanged': 0,
+                'pending': 0,
+                'skipped': 0,
+              },
+            }),
+          ),
+        ),
+      );
+      expect((await counted.client.write(keyed)).summary?.length, 5);
+      final replayed = Fake((_) => Reply(200, jsonEncode(answer({'replayed': true}))));
+      expect((await replayed.client.write(keyed)).replayed, isTrue);
+    },
+  );
+
+  test('a draft answer needs a draft, and an outcome that is applied or pending', () async {
+    for (final body in [
+      '{"draft":"dr_1"}',
+      '{"draft":"dr_1","outcome":"queued"}',
+      '{"outcome":"applied"}',
+    ]) {
+      final error = await caught(() => Fake((_) => Reply(200, body)).client.submitDraft({}));
+      expect(error?.code, 'bad_reply', reason: body);
+      expect(error?.message, 'the draft answer has no draft or outcome');
+    }
+    for (final outcome in ['applied', 'pending']) {
+      final fake = Fake((_) => Reply(200, '{"draft":"dr_1","outcome":"$outcome"}'));
+      expect((await fake.client.submitDraft({})).outcome, outcome);
+    }
+  });
+
+  test(
     'sends a task in any Unicode as UTF-8 bytes, and refuses a key it cannot send before sending',
     () async {
       final fake = Fake((_) => Reply(200, saved));

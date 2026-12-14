@@ -945,7 +945,7 @@ void main() {
       final sdk = base(FakeService(null, draftOutcome: 'pending')).build();
       final error = await caught(sdk.init);
       expect(error?.code, 'schema_pending');
-      expect(error?.details, {'draft': 'dr_1', 'outcome': 'pending'});
+      expect(error?.details, {'draft': 'dr_1'});
       expect(sdk.initialized, isFalse);
     });
 
@@ -1314,6 +1314,31 @@ void main() {
       },
     );
 
+    test('refuses a record with only its key fields, naming it, sending nothing', () async {
+      final service = FakeService(ridesState());
+      final sdk = base(service, MailProvider([rides, notes])).build();
+      await sdk.init();
+      RecordOf keyOnly([Map<String, Object?> extra = const {}]) =>
+          RecordOf('rides', {'origin': 'app', 'ride_id': 'r-9', ...extra});
+      final error = await caught(() => sdk.write([Ride('r-1', 1), Note('n'), keyOnly()]));
+      expect(error?.code, 'invalid_argument');
+      expect(error?.status, isNull);
+      expect(error?.details, {'table': 'rides', 'record': 2});
+      expect(
+        error?.message,
+        'record 2 (table rides) has only its source key fields: give at least one other field to '
+        'write',
+      );
+      expect(service.posts(), isEmpty);
+      // A field set to null is a value to write.
+      expect(
+        await sdk.write([
+          keyOnly({'fare': null}),
+        ]),
+        const WriteResult(records: 1, created: 1),
+      );
+    });
+
     test("names the caller's record when the service refuses an op of a later part", () async {
       final service = FakeService(ridesState(), invalid: -1);
       final sdk = base(service, MailProvider([rides, notes])).build();
@@ -1594,57 +1619,69 @@ void main() {
       expect(await sdk.write([Note('a')]), const WriteResult(records: 1, created: 1));
     });
 
+    test('an answer to a write by source key without external_key_summary is a bad reply', () async {
+      final stripped = FakeService(
+        ridesState(),
+        changes: {'/v1/writes': (b) => {...b}..remove('external_key_summary')},
+      );
+      final sdk = base(stripped, MailProvider([rides, notes])).build();
+      await sdk.init();
+      final error = await caught(() => sdk.write([Ride('r-1', 1)]));
+      expect(error?.code, 'bad_reply');
+      expect(error?.message, startsWith('the write answer has no external_key_summary'));
+      expect((await caught(() => sdk.revoke([Ride('r-1', 0)])))?.code, 'bad_reply');
+      // A table without a source key needs none.
+      expect(await sdk.write([Note('n')]), const WriteResult(records: 1, created: 1));
+    });
+
     test(
-      'by source key: counted from the ops without a summary; counts not numbers and outcomes it '
-      'does not know count as none',
+      'a summary without one of its counts, or with one not a whole number, is a bad reply',
       () async {
-        const keyedNotes = TableDefinition(
-          name: 'notes',
-          description: 'Notes keyed by their text',
-          time: TableTime.none,
-          fields: [FieldDefinition('text', FieldType.text, 'The note')],
-          externalKey: ['text'],
-        );
-        SlotState state() => (
-          1,
-          [
-            ('notes', ['text'], ['text']),
-          ],
-        );
-        final noSummary = FakeService(
-          state(),
-          changes: {
-            '/v1/writes': (b) => {
-              ...b..remove('external_key_summary'),
-              'ops': [
-                {'outcome': 'created'},
-                {'outcome': 'merged_elsewhere'},
-                {'outcome': 'unchanged'},
-              ],
+        for (final summary in <Map<String, Object?>>[
+          {'created': 1, 'updated': 0, 'pending': 0, 'skipped': 0},
+          {'created': '1', 'updated': 0, 'unchanged': 0, 'pending': 0, 'skipped': 0},
+          {'created': 1.5, 'updated': 0, 'unchanged': 0, 'pending': 0, 'skipped': 0},
+          {'created': -1, 'updated': 0, 'unchanged': 0, 'pending': 0, 'skipped': 0},
+        ]) {
+          ConnectorClient.reset();
+          final service = FakeService(
+            ridesState(),
+            changes: {
+              '/v1/writes': (b) => {...b, 'external_key_summary': summary},
             },
-          },
-        );
-        final a = base(noSummary, MailProvider([keyedNotes])).build();
-        await a.init();
-        expect(
-          await a.write([Note('x'), Note('y'), Note('z')]),
-          const WriteResult(records: 3, created: 1, unchanged: 1),
-        );
-        ConnectorClient.reset();
-        final oddSummary = FakeService(
-          state(),
-          changes: {
-            '/v1/writes': (b) => {
-              ...b,
-              'external_key_summary': {'created': '1', 'updated': 2.0, 'moved': 1},
-            },
-          },
-        );
-        final b = base(oddSummary, MailProvider([keyedNotes])).build();
-        await b.init();
-        expect(await b.write([Note('x'), Note('y')]), const WriteResult(records: 2, updated: 2));
+          );
+          final sdk = base(service, MailProvider([rides, notes])).build();
+          await sdk.init();
+          final error = await caught(() => sdk.write([Ride('r-1', 1)]));
+          expect(error?.code, 'bad_reply', reason: '$summary');
+        }
       },
     );
+
+    test('a summary with a count it does not know: write goes on, counting the others', () async {
+      final service = FakeService(
+        ridesState(),
+        changes: {
+          '/v1/writes': (b) => {
+            ...b,
+            'external_key_summary': {
+              'created': 1,
+              'updated': 1.0,
+              'unchanged': 0,
+              'pending': 0,
+              'skipped': 0,
+              'moved': 1,
+            },
+          },
+        },
+      );
+      final sdk = base(service, MailProvider([rides, notes])).build();
+      await sdk.init();
+      expect(
+        await sdk.write([Ride('r-1', 1), Ride('r-2', 2), Ride('r-3', 3)]),
+        const WriteResult(records: 3, created: 1, updated: 1),
+      );
+    });
 
     test(
       'a catalog without slot_id, timezone or kind, and with fields it does not know: init goes on',
@@ -1681,20 +1718,36 @@ void main() {
       },
     );
 
-    test(
-      'a draft outcome it does not know is not taken for applied: schema_pending, naming it',
-      () async {
+    test('a draft answer whose outcome is neither applied nor pending is a bad reply', () async {
+      for (final outcome in ['queued', null]) {
+        ConnectorClient.reset();
         final service = FakeService(
           null,
-          draftOutcome: 'pending',
           changes: {
-            '/v1/drafts': (b) => {...b, 'outcome': 'queued'},
+            '/v1/drafts': (b) => {...b, 'outcome': outcome},
           },
         );
         final error = await caught(() => base(service).build().init());
-        expect(error?.code, 'schema_pending');
-        expect(error?.details, {'draft': 'dr_1', 'outcome': 'queued'});
-      },
-    );
+        expect(error?.code, 'bad_reply', reason: '$outcome');
+        expect(error?.message, 'the draft answer has no draft or outcome');
+      }
+      // Adding to a slot: not taken for a draft waiting for the user.
+      ConnectorClient.reset();
+      final grow = FakeService(
+        (
+          3,
+          [
+            ('messages', ['message_id', 'received_at', 'subject'], null),
+          ],
+        ),
+        changes: {
+          '/v1/drafts': (b) => {...b, 'outcome': 'queued'},
+        },
+      );
+      final sdk = base(grow).build();
+      expect((await caught(sdk.init))?.code, 'bad_reply');
+      expect(sdk.pending, isNull);
+      expect(sdk.initialized, isFalse);
+    });
   });
 }
