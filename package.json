@@ -20,7 +20,7 @@
     "check:cli": "vitest run cli",
     "check:android": "cd android && ./gradlew --console=plain :saveslot-connector:testDebugUnitTest :app:assembleDebug",
     "check:ios": "cd ios && swift test && xcodebuild -quiet -project App/Demo.xcodeproj -scheme Demo -destination 'generic/platform=iOS Simulator' build CODE_SIGNING_ALLOWED=NO",
-    "check:flutter": "cd flutter && dart analyze && dart test && cd example && flutter analyze --suppress-analytics && flutter test --suppress-analytics",
+    "check:flutter": "cd flutter && dart pub get && dart analyze && dart test && cd example && flutter analyze --suppress-analytics && flutter test --suppress-analytics",
     "check:react-native": "cd react-native/example && npm ci --no-audit --no-fund && npm run typecheck",
     "check:react-native:ios": "pnpm check:react-native && cd react-native/example && npm run pods && npm run build:ios",
     "changeset": "changeset",

@@ -467,7 +467,7 @@ saveslot source <args...>
 | `pnpm check` | TypeScript 类型检查、Biome、Vitest：CLI 的单元测试和基于小模板的端到端测试，以及各脚本的测试 | 文档链接、JSON 例子。打包内容和从每个包创建出来的工程，由 `pnpm pack:<包>` 与 `pnpm release smoke` 检查，发布工作流会跑它们 |
 | `pnpm check:android` | SDK 单元测试、Demo 编译 | ktlint、`fixtures/` 里的测试向量 |
 | `pnpm check:ios` | `swift test`、`xcodebuild` 编译 Demo（需要 macOS） | SwiftFormat、`fixtures/` 里的测试向量 |
-| `pnpm check:flutter` | `dart analyze`、`dart test`、Demo 的 `flutter analyze` 与 `flutter test` | `fixtures/` 里的测试向量 |
+| `pnpm check:flutter` | `dart pub get`、`dart analyze`、`dart test`、Demo 的 `flutter analyze` 与 `flutter test` | `fixtures/` 里的测试向量 |
 | `pnpm check:react-native` | Demo 的 `npm ci` 与类型检查（connector-ts 在 saveslot 仓库里测）；在 macOS 上，`pnpm check:react-native:ios` 还会 `pod install` 并编译 iOS 应用 | |
 
 - CI 在每个 pull request 和每次推到 `main` 时，在 Linux 上跑 `pnpm check` 和快检查（pull request 标题、DCO 签名、禁用词、密钥扫描），还不跑各平台的检查。作者推送前在本机跑 `pnpm check`，以及改动涉及的每个平台的 `check:<平台>`，结果贴进 pull request。
