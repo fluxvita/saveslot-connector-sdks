@@ -36,8 +36,9 @@ The TypeScript SDK in the saveslot repository (`@fluxvita/saveslot-connector-ts`
 
 - Node 24.22.1 or later on the 24 line, or 26.12.1 or later (`.nvmrc`), TypeScript strict mode, ESM only; pnpm workspace; Biome; Changesets.
 - Android: Kotlin and Gradle. iOS: Swift Package Manager and Xcode. Flutter: Dart and the Flutter SDK. React Native: TypeScript, React Native CLI, CocoaPods (the template only).
-- Run `pnpm check` on the head before every push, with the toolchain of every platform the change touches, and put the result in the pull request. Run `pnpm terms` (forbidden terms, ruling-number references) too. CI runs the quick checks (title, sign-off, forbidden terms, secrets) and `pnpm check` on Linux; it has no macOS runner yet, so iOS is checked only on your machine.
-- Never publish from CI, and never publish unless the person you work for asks you to; releases follow [`CONTRIBUTING.md`](CONTRIBUTING.md#releasing).
+- Run `pnpm check` on the head before every push, with the toolchain of every platform the change touches, and put the result in the pull request. Run `pnpm terms` (forbidden terms, ruling-number references) too. CI runs the quick checks (title, sign-off, forbidden terms, secrets) and `pnpm check` on Linux; it runs no platform checks on pull requests and has no macOS runner for them, so iOS is checked only on your machine (the release workflow checks a package on its platform before publishing it).
+- Packages are published only by the `release` workflow (`.github/workflows/release.yml`), run by hand on `main` by a maintainer; see [`CONTRIBUTING.md`](CONTRIBUTING.md#releasing). Never run it, and never run `npm publish` or `pnpm publish` without `--dry-run`, unless the person you work for asks you to. Do not change the npm trusted publishers, the GitHub environment `npm` or any registry credential.
+- A package's release pull request comes from `pnpm version:<package>` and is titled `chore(release): <package> <version>`. `pnpm pack:<package>` and `pnpm release smoke <package> <tarball>` check a package locally without publishing it.
 
 ## Commits
 

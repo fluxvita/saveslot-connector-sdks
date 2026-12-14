@@ -1,15 +1,27 @@
 {
   "name": "@fluxvita/saveslot-connector-flutter",
   "version": "0.0.1",
-  "private": true,
   "description": "The saveslot connector SDK for Flutter, and the project template a connector starts from.",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fluxvita/saveslot-connector-sdks.git",
+    "directory": "flutter"
+  },
+  "homepage": "https://github.com/fluxvita/saveslot-connector-sdks/tree/main/flutter#readme",
+  "bugs": "https://github.com/fluxvita/saveslot-connector-sdks/issues",
   "files": [
     "README.md",
     "saveslot-template.json",
     "pubspec.yaml",
     "analysis_options.yaml",
     "lib/",
-    "example/"
-  ]
+    "example/",
+    "LICENSE",
+    "NOTICE",
+    "CHANGELOG.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
 }

@@ -1,0 +1,215 @@
+# Publishes one package of this repository to npm (CONTRIBUTING.md, "Releasing"): by hand, on
+# main, the version its package.json has there, when npm does not have it yet and it is not tagged.
+# The commit must have passed `ci` on its push to main. A maintainer runs it; an agent does not,
+# unless the person it works for asks.
+#
+#   prepare  refuses a run off main, a version tagged or on npm already, and a commit whose `ci`
+#            did not pass; packs the package (`release.ts pack`: npm's tarball, its files checked)
+#            and keeps the tarball for the next jobs.
+#   check    the package's full check (`pnpm check` and `pnpm check:<package>`) on a runner with
+#            its toolchain: macOS for ios, Linux for the others. Then the tarball in a clean
+#            project (`release.ts smoke`): a platform package made into a project by the CLI and
+#            built (Android: assembleDebug; iOS: xcodebuild for the simulator; Flutter: analyze
+#            and test; React Native: npm ci and the type check); the CLI installed and run. Ends
+#            with `pnpm publish --dry-run` of the tarball.
+#   publish  not on a dry run. Publishes that same tarball (its checksum checked) through npm
+#            trusted publishing, with provenance, as `latest` (a prerelease as `next`), tags the
+#            commit `<package>-v<version>` and creates the GitHub Release of that tag with the
+#            version's changelog entries as its notes.
+#
+# Not checked here: the React Native template's native builds (pod install and the iOS app, the
+# Android app), which `pnpm check:react-native:ios` runs on a Mac; the check runs its type check.
+#
+# Only `publish` runs in the environment `npm` and can get an OIDC token: the checks run the
+# packages' build tools and their dependencies (Gradle plugins, pub and npm packages), which never
+# see a token. No npm token is stored anywhere: pnpm trades the job's OIDC token for a short-lived
+# one of this package (npm trusted publishing), and setup-node is given no registry.
+
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: The package to release
+        type: choice
+        options: [cli, android, ios, flutter, react-native]
+      dry_run:
+        description: Dry run, through every step but publishing, tagging and the GitHub Release
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.package }}
+  cancel-in-progress: false
+
+env:
+  PACKAGE: ${{ inputs.package }}
+
+jobs:
+  prepare:
+    if: github.repository == 'fluxvita/saveslot-connector-sdks'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read # the `ci` run of the commit
+    outputs:
+      name: ${{ steps.info.outputs.name }}
+      version: ${{ steps.info.outputs.version }}
+      tag: ${{ steps.info.outputs.tag }}
+      dist_tag: ${{ steps.info.outputs.dist_tag }}
+      tarball: ${{ steps.pack.outputs.file }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Refuse a run off main
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::A release runs on main only, not on $GITHUB_REF."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the tags
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - id: info
+        run: node scripts/release.ts info "$PACKAGE" | tee -a "$GITHUB_OUTPUT"
+      - name: Refuse a version released already, or a commit whose ci did not pass
+        env:
+          NAME: ${{ steps.info.outputs.name }}
+          VERSION: ${{ steps.info.outputs.version }}
+          TAG: ${{ steps.info.outputs.tag }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "::error::$TAG is tagged already: bump the version with pnpm version:$PACKAGE first."
+            exit 1
+          fi
+          if npm view "${NAME}@${VERSION}" version >/dev/null 2>&1; then
+            echo "::error::${NAME}@${VERSION} is on npm already: bump the version with pnpm version:$PACKAGE first."
+            exit 1
+          fi
+          runs="$(gh run list --workflow ci --commit "$GITHUB_SHA" --event push --status success \
+            --json databaseId --jq length)"
+          if [ "$runs" -lt 1 ]; then
+            echo "::error::ci has not passed on $GITHUB_SHA after its push to main: wait for it, or fix it first."
+            exit 1
+          fi
+          echo "Releasing ${NAME}@${VERSION} from $GITHUB_SHA."
+      - run: pnpm install --frozen-lockfile
+      - id: pack
+        run: |
+          node scripts/release.ts pack "$PACKAGE" "$RUNNER_TEMP/pack" > "$RUNNER_TEMP/pack.out"
+          cat "$RUNNER_TEMP/pack.out"
+          tarball="$(sed -n 's/^tarball=//p' "$RUNNER_TEMP/pack.out")"
+          echo "file=$(basename "$tarball")" >> "$GITHUB_OUTPUT"
+          sed -n 's/^sha256=/sha256=/p' "$RUNNER_TEMP/pack.out" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/pack/${{ steps.pack.outputs.file }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: The GitHub Release's notes
+        env:
+          DIST_TAG: ${{ steps.info.outputs.dist_tag }}
+        run: node scripts/release.ts notes "$PACKAGE" "$DIST_TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  check:
+    needs: prepare
+    # iOS builds with Xcode, which only macOS has; the other packages check on Linux.
+    runs-on: ${{ inputs.package == 'ios' && 'macos-26' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      TARBALL: ${{ needs.prepare.outputs.tarball }}
+      SHA256: ${{ needs.prepare.outputs.sha256 }}
+      DIST_TAG: ${{ needs.prepare.outputs.dist_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      # Android: the runner's Android SDK and its JDK 21 (the template targets Java 17).
+      - if: inputs.package == 'android'
+        run: echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+      - if: inputs.package == 'flutter'
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: 3.44.1
+      - run: pnpm install --frozen-lockfile
+      - name: The package's full check
+        run: |
+          pnpm check
+          pnpm "check:$PACKAGE"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/pack
+      - name: The tarball in a clean project
+        run: |
+          echo "${SHA256}  $RUNNER_TEMP/pack/$TARBALL" | shasum -a 256 -c -
+          node scripts/release.ts smoke "$PACKAGE" "$RUNNER_TEMP/pack/$TARBALL"
+      - name: pnpm publish --dry-run
+        run: pnpm publish "$RUNNER_TEMP/pack/$TARBALL" --dry-run --tag "$DIST_TAG" --no-git-checks
+
+  publish:
+    needs: [prepare, check]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # The environment `npm`, whose deployment branch is main: the packages' trusted publishers on
+    # npm name it with this workflow file, so a copy of this file run on another branch gets no
+    # token npm accepts (CONTRIBUTING.md, "Releasing").
+    environment: npm
+    permissions:
+      contents: write # the tag and the GitHub Release
+      id-token: write # npm trusted publishing (OIDC), and provenance
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NAME: ${{ needs.prepare.outputs.name }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      DIST_TAG: ${{ needs.prepare.outputs.dist_tag }}
+      TARBALL: ${{ needs.prepare.outputs.tarball }}
+      SHA256: ${{ needs.prepare.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/pack
+      # npm trusted publishing: pnpm (12.12.1 or later) trades the job's OIDC token for a
+      # short-lived token of this package. The tarball is the one `check` verified.
+      - id: publish
+        run: |
+          echo "${SHA256}  $RUNNER_TEMP/pack/$TARBALL" | sha256sum -c -
+          pnpm publish "$RUNNER_TEMP/pack/$TARBALL" --tag "$DIST_TAG" --no-git-checks
+      - run: |
+          git tag "$TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG"
+      # Titled by the package, as its tag is (`android 0.2.0` for `android-v0.2.0`). Never marked
+      # the repository's latest release: the packages are released on their own.
+      - run: |
+          node scripts/release.ts notes "$PACKAGE" "$DIST_TAG" > "$RUNNER_TEMP/notes.md"
+          prerelease=""
+          case "$VERSION" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$TAG" --verify-tag --title "${PACKAGE} ${VERSION}" \
+            --notes-file "$RUNNER_TEMP/notes.md" --latest=false $prerelease

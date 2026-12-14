@@ -14,9 +14,9 @@ Like saveslot, it is open source under Apache-2.0, and follows the same workflow
 
 ## Status
 
-Working, not published: the CLI (`slsource`) and the Android, iOS, Flutter and React Native packages create projects that build and run. No package is on npm yet.
+Working, not published: the CLI (`slsource`) and the Android, iOS, Flutter and React Native packages create projects that build and run. No package is on npm yet. Each package is published on its own by the `release` workflow, run by a maintainer once the package's one-time npm setup is done (see [Releasing](CONTRIBUTING.md#releasing)).
 
-Planned and not written yet, though described below where it belongs (each place says so): the specification (`docs/zh-CN/spec/`), the guide (`docs/zh-CN/guide/`), the test vectors (`fixtures/`), the pack and release scripts, and the saveslot CLI's `source` forward. Until the spec and the vectors exist, each SDK's tests are connector-ts's own test cases, ported.
+Planned and not written yet, though described below where it belongs (each place says so): the specification (`docs/zh-CN/spec/`), the guide (`docs/zh-CN/guide/`), the test vectors (`fixtures/`), the compatibility table, and the saveslot CLI's `source` forward. Until the spec and the vectors exist, each SDK's tests are connector-ts's own test cases, ported.
 
 ## What this repository does
 
@@ -51,13 +51,13 @@ saveslot-connector-sdks/
 ├── SECURITY.md  SECURITY.zh-CN.md     # How to report a security issue
 ├── TRADEMARKS.md  TRADEMARKS.zh-CN.md
 ├── LICENSE  NOTICE                    # Apache-2.0
-├── .github/                           # Issue templates (Bug / Task / Research), the pull request template, and CI (workflows/ci.yml): quick checks (title, sign-off, forbidden terms, secrets) and `pnpm check` on Linux, calling package.json scripts
+├── .github/                           # Issue templates (Bug / Task / Research), the pull request template, CI (workflows/ci.yml): quick checks (title, sign-off, forbidden terms, secrets) and `pnpm check` on Linux, calling package.json scripts; and the release (workflows/release.yml), run by hand
 ├── .gitleaks.toml                     # Secret scanning
 ├── .changeset/                        # Version and release notes
 ├── .nvmrc  biome.json
-├── package.json                       # The root project (private, never published): the check scripts of each package (pack and release scripts: planned)
+├── package.json                       # The root project (private, never published): the check, pack and version scripts of each package
 ├── pnpm-workspace.yaml                # Lists the CLI and the platform packages, each its own npm package
-├── scripts/                           # Checks: DCO, pull request title, forbidden terms (doc links, pack and release: planned)
+├── scripts/                           # Checks: DCO, pull request title, forbidden terms; the release (release.ts) (doc links: planned)
 │
 ├── docs/zh-CN/
 │   ├── spec/                          # (planned) Specification: behavior is defined here, item by item against connector-ts
@@ -138,7 +138,7 @@ In short:
 
 ## The root: one package.json for every package
 
-The repository root is itself a `package.json` project (the root of the pnpm workspace, `"private": true`, never published). The five packages (`cli/`, `android/`, `ios/`, `flutter/`, `react-native/`) are each an npm package of their own; the root scripts check them, and are to pack and publish them, **each package on its own**. Today the root has `check`, `check:<platform>`, `terms`, `dco`, `mr-title` and `source`; the `pack:*`, `version:*` and `release:*` scripts below, and everything this section says about releasing, are planned:
+The repository root is itself a `package.json` project (the root of the pnpm workspace, `"private": true`, never published). The five packages (`cli/`, `android/`, `ios/`, `flutter/`, `react-native/`) are each an npm package of their own; the root scripts check, pack and version them, **each package on its own**:
 
 ```jsonc
 // package.json (root, excerpt)
@@ -153,24 +153,19 @@ The repository root is itself a `package.json` project (the root of the pnpm wor
     "check:flutter": "...",
     "check:react-native": "...",
 
-    "pack:android": "node scripts/pack.ts android",          // build the .tgz and list its files, without publishing
-    "pack:ios": "node scripts/pack.ts ios",
-    "pack:flutter": "node scripts/pack.ts flutter",
-    "pack:react-native": "node scripts/pack.ts react-native",
-    "pack:cli": "node scripts/pack.ts cli",
+    "pack:android": "node scripts/release.ts pack android dist-packages",   // the .tgz as npm gets it, checked, without publishing
+    "pack:ios": "node scripts/release.ts pack ios dist-packages",
+    "pack:flutter": "node scripts/release.ts pack flutter dist-packages",
+    "pack:react-native": "node scripts/release.ts pack react-native dist-packages",
+    "pack:cli": "node scripts/release.ts pack cli dist-packages",
 
-    "version:android": "node scripts/version.ts android",    // consume changesets: bump the version, write the changelog
-    "version:ios": "node scripts/version.ts ios",
-    "version:flutter": "node scripts/version.ts flutter",
-    "version:react-native": "node scripts/version.ts react-native",
-    "version:cli": "node scripts/version.ts cli",
+    "version:android": "node scripts/release.ts version android",          // consume changesets: bump the version, write the changelog
+    "version:ios": "node scripts/release.ts version ios",
+    "version:flutter": "node scripts/release.ts version flutter",
+    "version:react-native": "node scripts/release.ts version react-native",
+    "version:cli": "node scripts/release.ts version cli",
 
-    "release:android": "node scripts/release.ts android",    // check → pack → verify the package → npm publish (maintainer's machine)
-    "release:ios": "node scripts/release.ts ios",
-    "release:flutter": "node scripts/release.ts flutter",
-    "release:react-native": "node scripts/release.ts react-native",
-    "release:cli": "node scripts/release.ts cli",
-    "release": "node scripts/release.ts --unpublished"       // publish every package whose version is not on npm yet (maintainer's machine)
+    "release": "node scripts/release.ts"  // pnpm release smoke <package> <tarball>: the tarball in a clean project
   }
 }
 ```
@@ -178,29 +173,20 @@ The repository root is itself a `package.json` project (the root of the pnpm wor
 | Script | What it does |
 |---|---|
 | `pnpm check:<package>` | Checks one package: the SDK's unit tests and the demo (see "Checks" below for what each platform runs today) |
-| `pnpm pack:<package>` | Builds the `.tgz` under `dist-packages/` and prints the files in it, to see exactly what a release would contain |
-| `pnpm version:<package>` | Bumps one package: consumes its changesets, changes the version in its `package.json`, writes its changelog, records it in the compatibility table |
-| `pnpm release:<package>` | Publishes one package: `check:<package>` → `pack` → verify the package (no build output, `local.properties` or secrets; the template copies out and builds) → `npm publish` → tag `<package name>@<version>` |
-| `pnpm release` | Publishes, one after another, every package whose `package.json` version is not on npm yet |
+| `pnpm pack:<package>` | Packs the package with `npm pack` into `dist-packages/`, lists its files and checks them: the README, `LICENSE`, `NOTICE` and every file `files` names are there; no build output, local settings or credentials; a public manifest naming this repository and the package's directory |
+| `pnpm release smoke <package> <tarball>` | The tarball in a clean project: a platform package made into a project by the CLI and built; the CLI installed and run |
+| `pnpm version:<package>` | Bumps one package: consumes its changesets, changes the version in its `package.json`, writes its changelog |
 
-**Releases are published by a maintainer from their own machine, not by CI.** The release script runs every check of the package on the maintainer's machine before publishing, iOS included, which CI cannot check yet (it has no macOS runner). Publishing uses the maintainer's own npm account (`npm login`, with two-factor authentication); no credential is in the repository.
-
-Before publishing, `release:*` makes sure of the following, and refuses (publishing nothing) if any does not hold:
-
-- It runs on `main`, with a clean working tree, exactly at `origin/main` (what is published is always reviewed, merged code).
-- The package's version is not on npm yet and is recorded in the compatibility table.
-- The machine has the platform's toolchain (Xcode to release iOS); no check may be skipped.
-
-Every `release:*` takes `--dry-run`: it goes through every step, but does not `npm publish` or tag.
+**Releases are published by the `release` workflow** (`.github/workflows/release.yml`), never from anyone's machine once a package is on npm. A maintainer runs it by hand on `main`, with the package: it refuses a version that is tagged or on npm already and a commit whose `ci` did not pass, packs and checks the package, runs its full check on a runner with its toolchain (macOS for iOS, Linux for the others), checks the tarball in a clean project, and publishes that tarball through npm trusted publishing with provenance (no npm token is stored anywhere), tags the commit `<package>-v<version>` and creates its GitHub Release. Its dry run goes through every step but publishing, tagging and the Release.
 
 Releasing a package, with Android as the example:
 
 1. In everyday pull requests, a change to a package comes with a changeset (`pnpm changeset`) naming the package and the level of the bump.
-2. To release Android, a maintainer runs `pnpm version:android` and opens a pull request titled `chore(release): saveslot-connector-android 1.3.0`. Reviewers see the version, the changelog and the compatibility table change.
-3. Once it is merged, the maintainer checks out the latest `main` and runs `pnpm release:android`: check, pack, verify, `npm publish`, then the tag `@fluxvita/saveslot-connector-android@1.3.0`, pushed to the remote. `pnpm release` publishes every package whose version is not on npm yet in one go.
-4. When a step fails (a check, npm), no tag is made; fix it and run it again: a version already published is not published twice.
+2. To release Android, a maintainer runs `pnpm version:android` and opens a pull request titled `chore(release): android 0.2.0`. Reviewers see the version and the changelog change.
+3. Once it is merged and `ci` has passed on `main`, the maintainer runs the `release` workflow with `android`: a dry run first, then a run that publishes `@fluxvita/saveslot-connector-android@0.2.0` and tags `android-v0.2.0`.
+4. When a step fails before publishing, nothing is published and no tag is made; fix it and run it again. A version already on npm is never published twice.
 
-So a version change goes through a pull request and review like any other change, `main` is reached the same way, and each package is still versioned and released on its own.
+So a version change goes through a pull request and review like any other change, `main` is reached the same way, and each package is still versioned and released on its own. The details, and the setup an npm owner and a repository admin do once, are in [`CONTRIBUTING.md`](CONTRIBUTING.md#releasing).
 
 ## What the SDKs translate
 
@@ -444,7 +430,7 @@ saveslot source <args...>
 
 ## Workflow and conventions
 
-The same as saveslot's, with one difference for now: CI has no macOS runner, so iOS is checked only on the contributor's machine (see "Checks" below). The details are in [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md).
+The same as saveslot's, with one difference for now: CI has no macOS runner for pull requests, so iOS is checked only on the contributor's machine (see "Checks" below); the release workflow checks it on macOS before publishing it. The details are in [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md).
 
 **Language**
 
@@ -476,7 +462,7 @@ The same as saveslot's, with one difference for now: CI has no macOS runner, so 
 
 | Part | Today | Planned |
 |---|---|---|
-| `pnpm check` | TypeScript type check, Biome, Vitest: the CLI's unit tests and end-to-end tests against small templates, and the scripts' tests | Doc links, JSON examples, package contents (no build output, `local.properties` or secrets in an npm package); a smoke test that creates a project for every platform and builds it |
+| `pnpm check` | TypeScript type check, Biome, Vitest: the CLI's unit tests and end-to-end tests against small templates, and the scripts' tests | Doc links, JSON examples. The package contents and a project created from each package are checked by `pnpm pack:<package>` and `pnpm release smoke`, which the release workflow runs |
 | `pnpm check:android` | The SDK's unit tests, building the demo | ktlint, the vectors in `fixtures/` |
 | `pnpm check:ios` | `swift test`, `xcodebuild` of the demo (needs macOS) | SwiftFormat, the vectors in `fixtures/` |
 | `pnpm check:flutter` | `dart analyze`, `dart test`, `flutter analyze` and `flutter test` of the demo | The vectors in `fixtures/` |
@@ -490,13 +476,13 @@ The same as saveslot's, with one difference for now: CI has no macOS runner, so 
 
 ## Versions and releases
 
-How versions and releases are to work; the scripts and the compatibility table are not written yet.
+How versions and releases work; the compatibility table is not written yet.
 
 - **Each package is versioned and released on its own**: an Android bug fix releases Android only, not iOS or React Native too. Changesets record which packages each change affects and the level of each bump.
-- **Compatibility comes from a table, not from equal version numbers**: which connector-ts version and which saveslot service version each version of each platform package corresponds to is recorded in `docs/zh-CN/spec/05-compatibility.md`, and the release script checks that a new version is recorded there. The CLI picks the version it installs for each platform from this table.
+- **Compatibility comes from a table, not from equal version numbers**: which connector-ts version and which saveslot service version each version of each platform package corresponds to is to be recorded in `docs/zh-CN/spec/05-compatibility.md` (planned), and the release is then to check that a new version is recorded there. The CLI is to pick the version it installs for each platform from this table.
 - **A platform package's version is its SDK's version**: a created project depends on `^<version>` in its `package.json`; `npm update` upgrades only the SDK and leaves the code copied from the template alone. Improvements to the template only reach projects created afterwards.
-- **An npm package holds only the SDK's and the template's source**, as each package's `files` in `package.json` decides; the release script verifies it before publishing.
-- **Released by a maintainer from their own machine**; see [The root: one package.json for every package](#the-root-one-packagejson-for-every-package).
+- **An npm package holds only the SDK's and the template's source**, as each package's `files` in `package.json` decides, with its `LICENSE` and `NOTICE`; `pnpm pack:<package>` checks it, and the release workflow before publishing. The CLI ships its JavaScript build (`cli/dist/`).
+- **Released by the `release` workflow**, run by a maintainer; see [The root: one package.json for every package](#the-root-one-packagejson-for-every-package) and [Releasing](CONTRIBUTING.md#releasing).
 
 ## Working on this repository
 

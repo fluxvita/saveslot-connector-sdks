@@ -1,9 +1,15 @@
 {
   "name": "@fluxvita/saveslot-connector-ios",
   "version": "0.0.1",
-  "private": true,
   "description": "The saveslot connector SDK for iOS, and the project template a connector starts from.",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fluxvita/saveslot-connector-sdks.git",
+    "directory": "ios"
+  },
+  "homepage": "https://github.com/fluxvita/saveslot-connector-sdks/tree/main/ios#readme",
+  "bugs": "https://github.com/fluxvita/saveslot-connector-sdks/issues",
   "files": [
     "README.md",
     "saveslot-template.json",
@@ -13,6 +19,12 @@
     "App/Demo/",
     "App/Demo.xcodeproj/project.pbxproj",
     "App/Demo.xcodeproj/xcshareddata/",
-    "App/Config/"
-  ]
+    "App/Config/",
+    "LICENSE",
+    "NOTICE",
+    "CHANGELOG.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
 }

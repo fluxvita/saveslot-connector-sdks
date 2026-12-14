@@ -8,7 +8,7 @@
 # `check` is `pnpm check` on Linux: the type check, Biome and the tests of the repository's
 # scripts. The platform checks (`pnpm check:<package>`) are not run here yet; the author runs those
 # of every platform a change touches on their own machine and puts the result in the pull request.
-# Releases are published from a maintainer's machine, never from CI.
+# Releases are published by release.yml, run by hand on main once `ci` has passed there.
 #
 # Node is pinned to the version in `.nvmrc`; pnpm to the one in package.json `packageManager`.
 #

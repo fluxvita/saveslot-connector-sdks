@@ -14,9 +14,9 @@ TypeScript 端的 SDK 在 saveslot 主仓库里：`@fluxvita/saveslot-connector-
 
 ## 状态
 
-能用，未发布：CLI（`slsource`）以及 Android、iOS、Flutter、React Native 四个包创建出来的工程都能编译、运行。还没有任何包发布到 npm。
+能用，未发布：CLI（`slsource`）以及 Android、iOS、Flutter、React Native 四个包创建出来的工程都能编译、运行。还没有任何包发布到 npm。每个包由 `release` 工作流单独发布，在这个包的 npm 一次性设置做完之后由维护者运行（见[发布](CONTRIBUTING.zh-CN.md#发布)）。
 
-计划中、还没写的部分，下文写到时都会注明：规格（`docs/zh-CN/spec/`）、讲解（`docs/zh-CN/guide/`）、测试向量（`fixtures/`）、打包与发布脚本、saveslot CLI 的 `source` 转发。在规格和测试向量写出来之前，各端 SDK 的测试是从 connector-ts 自己的测试用例逐条移植的。
+计划中、还没写的部分，下文写到时都会注明：规格（`docs/zh-CN/spec/`）、讲解（`docs/zh-CN/guide/`）、测试向量（`fixtures/`）、兼容对照表、saveslot CLI 的 `source` 转发。在规格和测试向量写出来之前，各端 SDK 的测试是从 connector-ts 自己的测试用例逐条移植的。
 
 ## 这个仓库做什么
 
@@ -51,13 +51,13 @@ saveslot-connector-sdks/
 ├── SECURITY.md  SECURITY.zh-CN.md     # 安全问题的报告方式
 ├── TRADEMARKS.md  TRADEMARKS.zh-CN.md
 ├── LICENSE  NOTICE                    # Apache-2.0
-├── .github/                           # Issue 模板（Bug / Task / Research）、pull request 模板与 CI（workflows/ci.yml）：快检查（标题、签名、禁用词、密钥）与 Linux 上的 `pnpm check`，只调用 package.json 里的脚本
+├── .github/                           # Issue 模板（Bug / Task / Research）、pull request 模板；CI（workflows/ci.yml）：快检查（标题、签名、禁用词、密钥）与 Linux 上的 `pnpm check`，只调用 package.json 里的脚本；发布（workflows/release.yml），手动运行
 ├── .gitleaks.toml                     # 密钥扫描
 ├── .changeset/                        # 版本与发布记录
 ├── .nvmrc  biome.json
-├── package.json                       # 根工程（private，不发布）：各包的检查脚本（打包、发布脚本：计划中）
+├── package.json                       # 根工程（private，不发布）：各包的检查、打包、升版本脚本
 ├── pnpm-workspace.yaml                # 列出 cli 与各平台包，每个都是独立的 npm 包
-├── scripts/                           # 检查：DCO、pull request 标题、禁用词（文档链接、打包、发布：计划中）
+├── scripts/                           # 检查：DCO、pull request 标题、禁用词；发布（release.ts）（文档链接：计划中）
 │
 ├── docs/zh-CN/
 │   ├── spec/                          # （计划中）规格：行为在这里定义，与 connector-ts 的行为逐条对应
@@ -138,13 +138,13 @@ saveslot-connector-sdks/
 
 ## 根目录：一个 package.json 管所有包
 
-仓库根目录本身是一个 `package.json` 工程（pnpm workspace 的根，`"private": true`，自己不发布）。五个子包（`cli/`、`android/`、`ios/`、`flutter/`、`react-native/`）各是一个独立的 npm 包，根目录的脚本负责检查它们，将来也负责打包、发布，**每个包单独发布**。目前根目录有 `check`、`check:<平台>`、`terms`、`dco`、`mr-title` 和 `source`；下面的 `pack:*`、`version:*`、`release:*` 脚本，以及本节关于发布的内容，都是计划中的：
+仓库根目录本身是一个 `package.json` 工程（pnpm workspace 的根，`"private": true`，自己不发布）。五个子包（`cli/`、`android/`、`ios/`、`flutter/`、`react-native/`）各是一个独立的 npm 包，根目录的脚本负责检查、打包、升版本，**每个包单独发布**：
 
 ```jsonc
 // package.json（根目录，节选）
 {
   "name": "saveslot-connector-sdks",
-  "private": true,                        // 子包列在 pnpm-workspace.yaml
+  "private": true,                        // 子包列在 pnpm-workspace.yaml 里
   "scripts": {
     "check": "...",                       // 全部检查，见「开发流程与提交规范」
     "check:cli": "...",
@@ -153,54 +153,40 @@ saveslot-connector-sdks/
     "check:flutter": "...",
     "check:react-native": "...",
 
-    "pack:android": "node scripts/pack.ts android",          // 打出 .tgz 并列出包内文件，不发布
-    "pack:ios": "node scripts/pack.ts ios",
-    "pack:flutter": "node scripts/pack.ts flutter",
-    "pack:react-native": "node scripts/pack.ts react-native",
-    "pack:cli": "node scripts/pack.ts cli",
+    "pack:android": "node scripts/release.ts pack android dist-packages",   // 打出 npm 拿到的那个 .tgz 并检查，不发布
+    "pack:ios": "node scripts/release.ts pack ios dist-packages",
+    "pack:flutter": "node scripts/release.ts pack flutter dist-packages",
+    "pack:react-native": "node scripts/release.ts pack react-native dist-packages",
+    "pack:cli": "node scripts/release.ts pack cli dist-packages",
 
-    "version:android": "node scripts/version.ts android",    // 消费 changeset：升版本、写 CHANGELOG
-    "version:ios": "node scripts/version.ts ios",
-    "version:flutter": "node scripts/version.ts flutter",
-    "version:react-native": "node scripts/version.ts react-native",
-    "version:cli": "node scripts/version.ts cli",
+    "version:android": "node scripts/release.ts version android",          // 消费 changeset：升版本、写 CHANGELOG
+    "version:ios": "node scripts/release.ts version ios",
+    "version:flutter": "node scripts/release.ts version flutter",
+    "version:react-native": "node scripts/release.ts version react-native",
+    "version:cli": "node scripts/release.ts version cli",
 
-    "release:android": "node scripts/release.ts android",    // 检查 → 打包 → 校验包内容 → npm publish（维护者本机）
-    "release:ios": "node scripts/release.ts ios",
-    "release:flutter": "node scripts/release.ts flutter",
-    "release:react-native": "node scripts/release.ts react-native",
-    "release:cli": "node scripts/release.ts cli",
-    "release": "node scripts/release.ts --unpublished"       // 发布所有版本号还不在 npm 上的包（维护者本机）
+    "release": "node scripts/release.ts"  // pnpm release smoke <包> <tarball>：在干净的工程里检查 tarball
   }
 }
 ```
 
 | 脚本 | 做什么 |
 |---|---|
-| `pnpm check:<包>` | 只检查一个包：SDK 的单元测试和 Demo（各端目前跑什么见下文「检查」） |
-| `pnpm pack:<包>` | 在 `dist-packages/` 下打出 `.tgz`，打印包内文件清单，用来在发布前看清楚包里有什么 |
-| `pnpm version:<包>` | 只升一个包的版本：消费这个包的 changeset，改 `package.json` 的版本、写 CHANGELOG、登记兼容表 |
-| `pnpm release:<包>` | 发布一个包：`check:<包>` → `pack` → 校验包内容（没有构建产物、`local.properties`、密钥，模板能复制出来并编译） → `npm publish` → 打 tag `<包名>@<版本>` |
-| `pnpm release` | 依次发布所有「`package.json` 里的版本还不在 npm 上」的包 |
+| `pnpm check:<包>` | 检查一个包：SDK 的单元测试与 Demo（各平台目前跑什么，见下文「检查」） |
+| `pnpm pack:<包>` | 用 `npm pack` 把包打到 `dist-packages/`，列出包内文件并检查：README、`LICENSE`、`NOTICE` 和 `files` 写到的每个文件都在；没有构建产物、本机设置、凭据；manifest 是公开的，写明本仓库和这个包所在的目录 |
+| `pnpm release smoke <包> <tarball>` | 在干净的工程里检查 tarball：平台包由 CLI 创建成工程并编译；CLI 安装后运行 |
+| `pnpm version:<包>` | 只升一个包的版本：消费这个包的 changeset，改 `package.json` 的版本、写 CHANGELOG |
 
-**发布由维护者在本机执行，不占用 CI。** 发布脚本在维护者本机把这个包的检查全部跑完再发，包括 CI 还检查不了的 iOS（CI 还没有 macOS runner）。npm 发布用维护者自己的 npm 账号（`npm login`，开启两步验证），凭证不进仓库。
-
-`release:*` 发布前先确认这几件事，任何一条不满足就拒绝，不发任何东西：
-
-- 当前在 `main` 上，工作区干净，并且与 `origin/main` 完全一致（发出去的一定是评审合并过的代码）；
-- 这个包的版本还不在 npm 上，且已登记在兼容表里；
-- 本机有这个平台的工具链（发 iOS 要 Xcode），检查不允许跳过。
-
-所有 `release:*` 都支持 `--dry-run`：走完全部步骤，只是不 `npm publish`、不打 tag。
+**发布由 `release` 工作流完成**（`.github/workflows/release.yml`），包上了 npm 之后不再从任何人的机器上发布。维护者在 `main` 上手动运行它，选要发布的包：版本已经打过 tag 或已经在 npm 上、提交的 `ci` 没有通过，都会拒绝；然后打包并检查，在有这个平台工具链的 runner 上跑这个包的全部检查（iOS 在 macOS 上，其余在 Linux 上），在干净的工程里检查 tarball，再把这个 tarball 通过 npm trusted publishing 带 provenance 发布（任何地方都不存 npm 令牌），给提交打 tag `<包>-v<版本>`，建 GitHub Release。dry run 走完除发布、打 tag、建 Release 之外的全部步骤。
 
 发布一个包的流程（以 Android 为例）：
 
 1. 平时的 pull request 里，改了哪个包就附一份 changeset（`pnpm changeset`），写明影响哪个包、升哪一级。
-2. 要发 Android 时，维护者在本机跑 `pnpm version:android`，提一个 pull request，标题 `chore(release): saveslot-connector-android 1.3.0`。评审看的就是版本号、CHANGELOG 和兼容表的改动。
-3. 合并进 `main` 后，维护者在本机切到最新的 `main`，跑 `pnpm release:android`：检查、打包、校验、`npm publish`，再打 tag `@fluxvita/saveslot-connector-android@1.3.0` 并推到远端。也可以跑 `pnpm release`，一次发布所有版本还不在 npm 上的包。
-4. 中途失败（检查不过、npm 出错）时不打 tag；修好后重跑即可，已经发上去的版本不会再发一次。
+2. 要发 Android 时，维护者跑 `pnpm version:android`，提一个 pull request，标题 `chore(release): android 0.2.0`。评审看的就是版本号和 CHANGELOG 的改动。
+3. 合并进 `main`、`ci` 通过之后，维护者用 `android` 运行 `release` 工作流：先 dry run，再正式运行，发布 `@fluxvita/saveslot-connector-android@0.2.0` 并打 tag `android-v0.2.0`。
+4. 在发布之前失败时，什么也不发、不打 tag；修好后重跑即可。已经在 npm 上的版本不会再发一次。
 
-这样版本号的变化和别的改动一样经过 pull request 与评审，进 `main` 的方式不变；每个包仍然独立升版本、独立发布。
+这样版本号的变化和别的改动一样经过 pull request 与评审，进 `main` 的方式不变；每个包仍然独立升版本、独立发布。细节，以及 npm owner 和仓库管理员要做的一次性设置，见 [`CONTRIBUTING.zh-CN.md`](CONTRIBUTING.zh-CN.md#发布)。
 
 ## SDK 翻译什么
 
@@ -444,7 +430,7 @@ saveslot source <args...>
 
 ## 开发流程与提交规范
 
-与 saveslot 相同，目前有一处不同：CI 还没有 macOS runner，iOS 只在作者本机检查（见下文「检查」）。细节写在本仓库的 [`CONTRIBUTING.zh-CN.md`](CONTRIBUTING.zh-CN.md) 与 [`AGENTS.md`](AGENTS.md)：
+与 saveslot 相同，目前有一处不同：pull request 的 CI 还没有 macOS runner，iOS 只在作者本机检查（见下文「检查」）；发布工作流在发布前会在 macOS 上检查它。细节写在本仓库的 [`CONTRIBUTING.zh-CN.md`](CONTRIBUTING.zh-CN.md) 与 [`AGENTS.md`](AGENTS.md)：
 
 **语言**
 
@@ -476,7 +462,7 @@ saveslot source <args...>
 
 | 部分 | 目前 | 计划中 |
 |---|---|---|
-| `pnpm check` | TypeScript 类型检查、Biome、Vitest：CLI 的单元测试和基于小模板的端到端测试，以及各脚本的测试 | 文档链接、JSON 例子、打包内容（npm 包里没有构建产物、`local.properties`、密钥）；为每个平台创建工程并编译的冒烟测试 |
+| `pnpm check` | TypeScript 类型检查、Biome、Vitest：CLI 的单元测试和基于小模板的端到端测试，以及各脚本的测试 | 文档链接、JSON 例子。打包内容和从每个包创建出来的工程，由 `pnpm pack:<包>` 与 `pnpm release smoke` 检查，发布工作流会跑它们 |
 | `pnpm check:android` | SDK 单元测试、Demo 编译 | ktlint、`fixtures/` 里的测试向量 |
 | `pnpm check:ios` | `swift test`、`xcodebuild` 编译 Demo（需要 macOS） | SwiftFormat、`fixtures/` 里的测试向量 |
 | `pnpm check:flutter` | `dart analyze`、`dart test`、Demo 的 `flutter analyze` 与 `flutter test` | `fixtures/` 里的测试向量 |
@@ -490,13 +476,13 @@ saveslot source <args...>
 
 ## 版本与发布
 
-下面是版本与发布将来的做法；相关脚本和兼容对照表都还没写。
+下面是版本与发布的做法；兼容对照表还没写。
 
 - **每个包独立版本、独立发布**：Android 修了一个 bug 就只发 Android，不必连带 iOS、RN。用 Changesets 记录每个改动影响哪些包、升哪一级版本。
-- **兼容性靠对照表，不靠版本号相同**：每个平台包的每个版本对应哪个 connector-ts 版本、需要哪个 saveslot 服务版本，记在 `docs/zh-CN/spec/05-compatibility.md`，发布脚本会检查新版本已经登记。CLI 按这张表为每个平台选默认安装的版本。
+- **兼容性靠对照表，不靠版本号相同**：每个平台包的每个版本对应哪个 connector-ts 版本、需要哪个 saveslot 服务版本，将记在 `docs/zh-CN/spec/05-compatibility.md`（计划中），届时发布会检查新版本已经登记。CLI 将按这张表为每个平台选默认安装的版本。
 - **平台包的版本就是 SDK 的版本**：创建出来的工程在 `package.json` 里写 `^<版本>`，`npm update` 只升级 SDK，不动模板复制出来的代码。模板本身的改进只影响之后新建的工程。
-- **npm 包里只有 SDK 与模板的源码**，由各自 `package.json` 的 `files` 控制，发布脚本在发布前校验。
-- **由维护者在本机发布**，流程见「根目录：一个 package.json 管所有包」。
+- **npm 包里只有 SDK 与模板的源码**，以及 `LICENSE` 和 `NOTICE`，由各自 `package.json` 的 `files` 控制；`pnpm pack:<包>` 检查它，发布工作流在发布前也检查。CLI 发布的是编译出来的 JavaScript（`cli/dist/`）。
+- **由 `release` 工作流发布**，维护者运行；流程见「根目录：一个 package.json 管所有包」与[发布](CONTRIBUTING.zh-CN.md#发布)。
 
 ## 本仓库的开发
 

@@ -1,0 +1,17 @@
+{
+  // The CLI as published: Node does not strip types from files under node_modules/, so the package
+  // ships JavaScript, built from src/ into dist/ (`pnpm --filter @fluxvita/source build`, run by
+  // `pnpm pack` and the release before packing). In this repository the CLI runs from src/.
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "allowImportingTsExtensions": false,
+    "rewriteRelativeImportExtensions": true,
+    "rootDir": "src",
+    "outDir": "dist",
+    "declaration": false,
+    "sourceMap": false
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/**/*.test.ts"]
+}
