@@ -208,10 +208,10 @@ class ConnectorClient private constructor(
      * Writes records grouped by table, at most [RECORDS_PER_WRITE] to a write. Before sending
      * anything, throws `unknown_table` for a table `defineSchema` did not declare, or
      * `invalid_argument` for a key, task or record that cannot be sent (a record with a value JSON
-     * cannot carry; a record of a table with a source key that lacks a key field or has it null;
-     * two records of one table with the same source key). Once sending has started, an error
-     * carries `written`: what this call had applied before it (`key_reused` when the service
-     * refused a part because its key was used with other records).
+     * cannot carry, such as NaN or an infinity; a record of a table with a source key that lacks a
+     * key field or has it null; two records of one table with the same source key). Once sending
+     * has started, an error carries `written`: what this call had applied before it (`key_reused`
+     * when the service refused a part because its key was used with other records).
      *
      * A record of a table without a source key is a new row: writing it again adds it again, unless
      * the call is repeated with the same [key] within 24 hours. A record of a table with a source key
@@ -246,7 +246,7 @@ class ConnectorClient private constructor(
             val info =
                 tables[name.lowercase()]
                     ?: throw SaveslotException("unknown_table", "the connector did not declare a table $name")
-            val fields = fieldsJson(record.fields(), name, index)
+            val fields = fieldsJson(record.fields(), name, index, finite = true)
             keys[name.lowercase()]?.let { key ->
                 val seen = seenKeys.getOrPut(info) { mutableMapOf() }
                 val id = keyOf(fields, key, name, index)
@@ -700,14 +700,19 @@ private fun keyOf(
     return JsonArray(values).toString()
 }
 
-/** A record's fields as JSON, or `invalid_argument` naming the record (its table and index). */
+/**
+ * A record's fields as JSON, or `invalid_argument` naming the record (its table and index). With
+ * [finite], as for a record to write, a number that is not finite (NaN, an infinity) is refused too;
+ * without, as for a revoke's key fields, it is `null`, as connector-ts sends it.
+ */
 private fun fieldsJson(
     fields: Map<String, Any?>,
     table: String,
     index: Int,
+    finite: Boolean = false,
 ): JsonObject =
     try {
-        toJson(fields) as JsonObject
+        toJson(fields, finite) as JsonObject
     } catch (cause: NotJsonException) {
         throw SaveslotException(
             "invalid_argument",

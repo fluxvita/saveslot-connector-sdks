@@ -17,13 +17,18 @@ internal class NotJsonException(
 
 /**
  * A Kotlin value as JSON: text, numbers, booleans, null, lists and arrays of values, maps of text to
- * values. A number that is not finite is `null`, as JSON has no such number. Anything else, or a
- * list or map that contains itself, is a [NotJsonException].
+ * values. JSON has no number that is not finite (NaN, an infinity): with [finite], such a number is
+ * a [NotJsonException], as it is in a record's fields; without, it is `null`, as `JSON.stringify`
+ * writes it. Anything else, or a list or map that contains itself, is a [NotJsonException].
  */
-internal fun toJson(value: Any?): JsonElement = toJson(value, IdentityHashMap())
+internal fun toJson(
+    value: Any?,
+    finite: Boolean = false,
+): JsonElement = toJson(value, finite, IdentityHashMap())
 
 private fun toJson(
     value: Any?,
+    finite: Boolean,
     open: IdentityHashMap<Any, Unit>,
 ): JsonElement =
     when (value) {
@@ -31,22 +36,27 @@ private fun toJson(
         is String -> JsonPrimitive(value)
         is Boolean -> JsonPrimitive(value)
         is Int, is Long, is Short, is Byte -> JsonPrimitive(value as Number)
-        is Double -> if (value.isFinite()) JsonPrimitive(value) else JsonNull
-        is Float -> if (value.isFinite()) JsonPrimitive(value) else JsonNull
+        is Double -> if (value.isFinite()) JsonPrimitive(value) else notFinite(value, finite)
+        is Float -> if (value.isFinite()) JsonPrimitive(value) else notFinite(value, finite)
         is JsonElement -> value
         is Map<*, *> ->
             nested(value, open) {
                 JsonObject(
                     value.entries.associate { (k, v) ->
                         if (k !is String) throw NotJsonException("a map key is not text")
-                        k to toJson(v, open)
+                        k to toJson(v, finite, open)
                     },
                 )
             }
-        is Iterable<*> -> nested(value, open) { JsonArray(value.map { toJson(it, open) }) }
-        is Array<*> -> nested(value, open) { JsonArray(value.map { toJson(it, open) }) }
+        is Iterable<*> -> nested(value, open) { JsonArray(value.map { toJson(it, finite, open) }) }
+        is Array<*> -> nested(value, open) { JsonArray(value.map { toJson(it, finite, open) }) }
         else -> throw NotJsonException("a ${value::class.java.simpleName} is not a JSON value")
     }
+
+private fun notFinite(
+    value: Number,
+    finite: Boolean,
+): JsonElement = if (finite) throw NotJsonException("$value is not a JSON number") else JsonNull
 
 private fun nested(
     value: Any,

@@ -163,9 +163,9 @@ public actor ConnectorClient {
 
     /// Writes records grouped by table, at most `recordsPerWrite` to a write. Before sending
     /// anything, throws `unknown_table` for a table `defineSchema` did not declare, or
-    /// `invalid_argument` for a key, task or record that cannot be sent (a record of a table with a
-    /// source key that lacks a key field or has it null; two records of one table with the same
-    /// source key). Once sending has started, an error carries `written`: what this call had
+    /// `invalid_argument` for a key, task or record that cannot be sent (a record with a number JSON
+    /// cannot carry, NaN or an infinity; a record of a table with a source key that lacks a key
+    /// field or has it null; two records of one table with the same source key). Once sending has started, an error carries `written`: what this call had
     /// applied before it (`key_reused` when the service refused a part because its key was used
     /// with other records).
     ///
@@ -199,6 +199,7 @@ public actor ConnectorClient {
                 throw SaveslotError("unknown_table", "the connector did not declare a table \(name)")
             }
             let fields = record.fields()
+            try checkFinite(fields, table: name, index: index)
             if let key = keys[lower] {
                 let id = try keyOf(fields, key, table: name, index: index)
                 if let first = seenKeys[lower]?[id] {
@@ -586,6 +587,26 @@ private func revokedCount(_ receipt: WriteReceipt) -> Int {
 private func sameFields(_ a: [String]?, _ b: [String]?) -> Bool {
     let norm = { (l: [String]?) in (l ?? []).map(asciiLowercased).sorted() }
     return norm(a) == norm(b)
+}
+
+/// `invalid_argument` naming the record (its table and index) when a value in its fields, at any
+/// depth, is a number JSON cannot carry: NaN or an infinity. A `JSONValue` holds nothing else JSON
+/// cannot carry.
+private func checkFinite(_ fields: [String: JSONValue], table: String, index: Int) throws {
+    func finite(_ value: JSONValue) -> Bool {
+        switch value {
+        case let .double(d): d.isFinite
+        case let .array(a): a.allSatisfy(finite)
+        case let .object(o): o.values.allSatisfy(finite)
+        default: true
+        }
+    }
+    guard fields.values.allSatisfy(finite) else {
+        throw SaveslotError(
+            "invalid_argument",
+            "record \(index) (table \(table)) has a value JSON cannot carry (NaN or an infinity)",
+            details: ["table": .string(table), "record": .int(index)])
+    }
 }
 
 /// A record's source key, as one text to compare by: its key fields' values in the key's order,

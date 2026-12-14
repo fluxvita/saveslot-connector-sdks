@@ -9,8 +9,9 @@
 // `external_key_summary.revoked`. `changes` rewrites its answers on a path, as a later service would
 // give them.
 //
-// connector-ts's test of a record JSON cannot carry has no counterpart: a record's fields are
-// `JSONValue`s, so Swift refuses such a record when it is compiled.
+// connector-ts's test of a record JSON cannot carry (a BigInt, a cycle) has no counterpart: a
+// record's fields are `JSONValue`s, so Swift refuses such a record when it is compiled. Only a
+// number that is not finite gets through, and `write` refuses it.
 
 import Foundation
 import Testing
@@ -745,10 +746,30 @@ private func notes(_ n: Int, _ prefix: String = "note") -> [any SlotRecord] {
         let sdk = try base(service).build()
         try await sdk.initialize()
         _ = try await sdk.write([Note(text: "x", extra: [
-            "n": 5, "d": 1.5, "b": true, "z": nil, "l": [1, "a"], "m": ["k": "v"], "inf": .double(.infinity),
+            "n": 5, "d": 1.5, "b": true, "z": nil, "l": [1, "a"], "m": ["k": "v"],
         ])])
         let set = service.posts()[0].body?["ops"]?.arrayValue?[0]["set"]
-        #expect(set == object(#"{"text":"x","n":5,"d":1.5,"b":true,"z":null,"l":[1,"a"],"m":{"k":"v"},"inf":null}"#))
+        #expect(set == object(#"{"text":"x","n":5,"d":1.5,"b":true,"z":null,"l":[1,"a"],"m":{"k":"v"}}"#))
+    }
+
+    @Test func refusesARecordHoldingNaNOrAnInfinityBeforeSendingAnythingNamingIt() async throws {
+        let service = FakeService(mailState())
+        let sdk = try base(service).build()
+        try await sdk.initialize()
+        for value in [Double.nan, .infinity, -.infinity] {
+            let bad: [[String: JSONValue]] = [
+                ["n": .double(value)], ["l": [1, .double(value)]], ["m": ["value": .double(value)]],
+            ]
+            for extra in bad {
+                let error = await caught {
+                    _ = try await sdk.write([Note(text: "fine"), Note(text: "bad", extra: extra)], key: "k")
+                }
+                #expect(error?.code == "invalid_argument")
+                #expect(error?.status == nil)
+                #expect(error?.details == ["table": "notes", "record": 1])
+            }
+        }
+        #expect(service.posts().isEmpty)
     }
 
     // writes by source key

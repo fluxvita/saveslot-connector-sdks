@@ -8,7 +8,9 @@ public enum JSONValue: Sendable, Hashable {
     case null
     case bool(Bool)
     case int(Int)
-    /// A number with a fraction. One that is not finite is sent as `null`, as JSON.stringify does.
+    /// A number with a fraction. JSON has no number that is not finite (NaN, an infinity): `write`
+    /// refuses a record holding one with `invalid_argument`, before anything is sent. Anywhere else
+    /// it is encoded as `null`.
     case double(Double)
     case string(String)
     case array([JSONValue])
