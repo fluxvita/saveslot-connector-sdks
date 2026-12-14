@@ -165,9 +165,9 @@ public actor ConnectorClient {
     /// anything, throws `unknown_table` for a table `defineSchema` did not declare, or
     /// `invalid_argument` for a key, task or record that cannot be sent (a record with a number JSON
     /// cannot carry, NaN or an infinity; a record of a table with a source key that lacks a key
-    /// field or has it null; two records of one table with the same source key). Once sending has started, an error carries `written`: what this call had
-    /// applied before it (`key_reused` when the service refused a part because its key was used
-    /// with other records).
+    /// field or has it null; two records of one table with the same source key). Once sending has
+    /// started, an error carries `written`: what this call had applied before it (`key_reused` when
+    /// the service refused a part because its key was used with other records).
     ///
     /// `key` names this write: the same records written again under the same key within 24 hours
     /// are applied once, and come back counted in `replayed`. Each part sends
