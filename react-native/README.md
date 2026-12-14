@@ -7,7 +7,7 @@ The template is a standard React Native project, as `npx @react-native-community
 ## Create a project
 
 ```sh
-slsource create Health --platform react-native --app-name Health
+saveslot-connector create Health --platform react-native --app-name Health
 cd Health
 npm install
 npm run pods          # iOS only: installs the CocoaPods dependencies into ios/

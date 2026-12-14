@@ -58,7 +58,7 @@ No npm token is stored anywhere: not in the repository, not in its secrets, not 
    2. **Trusted publisher**: on npmjs.com, the package's Settings → Trusted publishing → GitHub Actions: organization `fluxvita`, repository `saveslot-connector-sdks`, workflow filename `release.yml`, environment `npm`. Every later version goes through the workflow.
    3. **Publishing access**: once the workflow has published a version, set the package's publishing access to "Require two-factor authentication and disallow tokens".
 
-The packages are `@fluxvita/source` (`cli`), `@fluxvita/saveslot-connector-android`, `@fluxvita/saveslot-connector-ios`, `@fluxvita/saveslot-connector-flutter` and `@fluxvita/saveslot-connector-react-native`.
+The packages are `@fluxvita/saveslot-connector-cli` (`cli`), `@fluxvita/saveslot-connector-android`, `@fluxvita/saveslot-connector-ios`, `@fluxvita/saveslot-connector-flutter` and `@fluxvita/saveslot-connector-react-native`.
 
 ## Where to talk
 

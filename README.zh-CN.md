@@ -14,7 +14,7 @@ TypeScript 端的 SDK 在 saveslot 主仓库里：`@fluxvita/saveslot-connector-
 
 ## 状态
 
-能用，未发布：CLI（`slsource`）以及 Android、iOS、Flutter、React Native 四个包创建出来的工程都能编译、运行。还没有任何包发布到 npm。每个包由 `release` 工作流单独发布，在这个包的 npm 一次性设置做完之后由维护者运行（见[发布](CONTRIBUTING.zh-CN.md#发布)）。
+能用：CLI（`saveslot-connector`）以及 Android、iOS、Flutter、React Native 四个包创建出来的工程都能编译、运行。Android、iOS、React Native 三个包已发布到 npm（0.1.0），Flutter 包和 CLI 还没有。每个包由 `release` 工作流单独发布，在这个包的 npm 一次性设置做完之后由维护者运行（见[发布](CONTRIBUTING.zh-CN.md#发布)）。
 
 计划中、还没写的部分，下文写到时都会注明：规格（`docs/zh-CN/spec/`）、讲解（`docs/zh-CN/guide/`）、测试向量（`fixtures/`）、兼容对照表、saveslot CLI 的 `source` 转发。在规格和测试向量写出来之前，各端 SDK 的测试是从 connector-ts 自己的测试用例逐条移植的。
 
@@ -39,7 +39,7 @@ React Native 不另做 SDK：connector-ts 在 React Native 上可以直接运行
 
 | 包 | 作用 |
 |---|---|
-| `@fluxvita/source` | CLI，命令是 `slsource`。saveslot CLI 转发到它（`saveslot source …`）是计划中的 |
+| `@fluxvita/saveslot-connector-cli` | CLI，命令是 `saveslot-connector`。saveslot CLI 转发到它（`saveslot source …`）是计划中的 |
 
 ## 仓库结构
 
@@ -74,8 +74,8 @@ saveslot-connector-sdks/
 │   ├── write/*.json
 │   └── errors/*.json
 │
-├── cli/                               # @fluxvita/source，命令 slsource
-│   ├── package.json                   # bin: slsource
+├── cli/                               # @fluxvita/saveslot-connector-cli，命令 saveslot-connector
+│   ├── package.json                   # bin: saveslot-connector
 │   └── src/
 │       ├── index.ts                   # 命令：create / platforms，以及 --help
 │       ├── create.ts                  # 创建流程：提问、临时目录、安装、复制、移到目标位置
@@ -227,13 +227,13 @@ connector-ts 发生变化时，先改规格和测试向量，各端再跟进；�
 pnpm source create Health --platform android          # 或：node cli/src/index.ts create …
 
 # 发布到 npm 之后
-npx @fluxvita/source create Health --platform android
+npx @fluxvita/saveslot-connector-cli create Health --platform android
 
 # 通过 saveslot CLI（计划中；只是转发，见下文「与 saveslot CLI 的关系」）
 saveslot source create Health --platform android
 ```
 
-在终端里只问没有默认值的问题：项目名称、平台、发布者，以及模板里没有默认值的问题。其余的值连同默认值列在一个问题「Customize the defaults?」下面，选 Yes 再逐个问。参数已经给出的问题不再问。加 `--yes` 或不在终端里运行时什么都不问：用参数和默认值，缺了必填的回答就报错退出。`slsource platforms` 列出平台，`slsource --help` 列出参数。
+在终端里只问没有默认值的问题：项目名称、平台、发布者，以及模板里没有默认值的问题。其余的值连同默认值列在一个问题「Customize the defaults?」下面，选 Yes 再逐个问。参数已经给出的问题不再问。加 `--yes` 或不在终端里运行时什么都不问：用参数和默认值，缺了必填的回答就报错退出。`saveslot-connector platforms` 列出平台，`saveslot-connector --help` 列出参数。
 
 ### 2. CLI 会问什么
 
@@ -243,7 +243,7 @@ saveslot source create Health --platform android
 
 | 问题 | 参数 | 校验 | 默认 |
 |---|---|---|---|
-| 项目名称 | 第一个参数：`slsource create <名称>` | 字母开头，字母数字和 `-`，≤50 | 无，必填 |
+| 项目名称 | 第一个参数：`saveslot-connector create <名称>` | 字母开头，字母数字和 `-`，≤50 | 无，必填 |
 | 平台 | `--platform` | `android` / `ios` / `flutter` / `react-native` | 无，必选 |
 | 发布者 | `--publisher` | 非空；不含 `< > & " ' \ $` 和反引号 | 无，必填 |
 | 显示名称 | `--display-name` | 非空，≤50；不含上述字符；不以 `@` 或 `?` 开头 | 项目名称 |
@@ -297,7 +297,7 @@ iOS 工程的构建设置都在一个文件里：`App/Config/Project.xcconfig`�
 ### 3. CLI 做了什么
 
 1. 读取参数；参数没给的话，问项目名称、平台和发布者。
-2. 在目标位置旁边建一个临时目录（`.<名称>.slsource-<pid>`），写一个最小的 `package.json`，在里面 `npm install` 平台包：`--from` 指定的那个，否则是 CLI 旁边的模板，否则是 `@fluxvita/saveslot-connector-<platform>@latest`。平台包从此是这个工程的依赖，SDK 就在 `node_modules/` 里。
+2. 在目标位置旁边建一个临时目录（`.<名称>.saveslot-connector-<pid>`），写一个最小的 `package.json`，在里面 `npm install` 平台包：`--from` 指定的那个，否则是 CLI 旁边的模板，否则是 `@fluxvita/saveslot-connector-<platform>@latest`。平台包从此是这个工程的依赖，SDK 就在 `node_modules/` 里。
 3. 读平台包的 `saveslot-template.json`，按上文的方式问它的问题。
 4. 按 `saveslot-template.json` 从 `node_modules/@fluxvita/saveslot-connector-<platform>/` 里把模板复制到临时目录：
    - 只复制模板部分，SDK 部分（`sdk/`、`Sources/`、`lib/`）不复制；
@@ -312,7 +312,7 @@ iOS 工程的构建设置都在一个文件里：`App/Config/Project.xcconfig`�
 
 ### 4. 创建出来的工程长什么样
 
-以 Android 为例，`slsource create Health --platform android --package com.acme.health`：
+以 Android 为例，`saveslot-connector create Health --platform android --package com.acme.health`：
 
 ```
 Health/
@@ -419,11 +419,11 @@ Health/
 
 ## 与 saveslot CLI 的关系
 
-`source` 这套命令**独立于 saveslot**，实现和发布都在本仓库（`@fluxvita/source`）。saveslot 那边将加一个很薄的转发（计划中，saveslot 里还没有）：
+`source` 这套命令**独立于 saveslot**，实现和发布都在本仓库（`@fluxvita/saveslot-connector-cli`）。saveslot 那边将加一个很薄的转发（计划中，saveslot 里还没有）：
 
 ```
 saveslot source <args...>
-  ⇒ npx --yes @fluxvita/source@<与本 saveslot 版本匹配的版本> <args...>
+  ⇒ npx --yes @fluxvita/saveslot-connector-cli@<与本 saveslot 版本匹配的版本> <args...>
 ```
 
 - 参数原样透传，退出码原样返回；saveslot 不解析、不校验任何 `source` 参数。
@@ -506,7 +506,7 @@ saveslot source <args...>
 
 ## 待定事项
 
-- [ ] 仓库名与包名：`saveslot-connector-sdks`、`@fluxvita/saveslot-connector-<platform>`、`@fluxvita/source` 与命令 `slsource` 是否就这样定。
+- [x] 仓库名与包名是否就这样定。**定了**：`saveslot-connector-sdks`、`@fluxvita/saveslot-connector-<platform>`、`@fluxvita/saveslot-connector-cli` 与命令 `saveslot-connector`（CLI 首次发布前叫 `@fluxvita/source`，这个名字看不出和 saveslot、连接器有关）。
 - [x] RN SDK 是否直接复用 connector-ts，还是同样逐项翻译。**直接复用**：React Native 应用直接用 connector-ts，React Native 的包里只有模板（[决策记录](docs/zh-CN/process/decisions/react-native-template-package.md)）。
 - [x] 是否要 Flutter（connector-ts 的 `ConnectorPlatform` 里已经有 `Flutter`）。**要**：`flutter/`。
 - [ ] SDK 在包里放源码（Gradle / Xcode 现场编译，能看源码、能断点）还是放编译好的产物（AAR / XCFramework，更彻底地只读，但要为每个架构打包）。本文按源码写。

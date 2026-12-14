@@ -14,7 +14,7 @@ Like saveslot, it is open source under Apache-2.0, and follows the same workflow
 
 ## Status
 
-Working, not published: the CLI (`slsource`) and the Android, iOS, Flutter and React Native packages create projects that build and run. No package is on npm yet. Each package is published on its own by the `release` workflow, run by a maintainer once the package's one-time npm setup is done (see [Releasing](CONTRIBUTING.md#releasing)).
+Working: the CLI (`saveslot-connector`) and the Android, iOS, Flutter and React Native packages create projects that build and run. The Android, iOS and React Native packages are on npm (0.1.0); the Flutter package and the CLI are not yet. Each package is published on its own by the `release` workflow, run by a maintainer once the package's one-time npm setup is done (see [Releasing](CONTRIBUTING.md#releasing)).
 
 Planned and not written yet, though described below where it belongs (each place says so): the specification (`docs/zh-CN/spec/`), the guide (`docs/zh-CN/guide/`), the test vectors (`fixtures/`), the compatibility table, and the saveslot CLI's `source` forward. Until the spec and the vectors exist, each SDK's tests are connector-ts's own test cases, ported.
 
@@ -39,7 +39,7 @@ And one CLI, independent of any platform, that asks the questions, validates the
 
 | Package | Purpose |
 |---|---|
-| `@fluxvita/source` | The CLI, run as `slsource`. A forward from the saveslot CLI (`saveslot source …`) is planned |
+| `@fluxvita/saveslot-connector-cli` | The CLI, run as `saveslot-connector`. A forward from the saveslot CLI (`saveslot source …`) is planned |
 
 ## Layout
 
@@ -74,8 +74,8 @@ saveslot-connector-sdks/
 │   ├── write/*.json
 │   └── errors/*.json
 │
-├── cli/                               # @fluxvita/source, the command slsource
-│   ├── package.json                   # bin: slsource
+├── cli/                               # @fluxvita/saveslot-connector-cli, the command saveslot-connector
+│   ├── package.json                   # bin: saveslot-connector
 │   └── src/
 │       ├── index.ts                   # Commands: create / platforms, and --help
 │       ├── create.ts                  # The create flow: questions, staging directory, install, copy, move into place
@@ -227,13 +227,13 @@ When connector-ts changes, the spec and the test vectors change first, then the 
 pnpm source create Health --platform android          # or: node cli/src/index.ts create …
 
 # Once published on npm
-npx @fluxvita/source create Health --platform android
+npx @fluxvita/saveslot-connector-cli create Health --platform android
 
 # Through the saveslot CLI (planned; it only forwards, see "The saveslot CLI" below)
 saveslot source create Health --platform android
 ```
 
-On a terminal, only what has no default is asked: the project name, the platform, the publisher, and any template question without a default. Every other value is shown with its default under one question, "Customize the defaults?"; Yes asks them one by one. A question answered by an option is not asked. With `--yes`, or without a terminal, nothing is asked: options and defaults are taken, and a missing required answer stops the CLI. `slsource platforms` lists the platforms; `slsource --help` lists the options.
+On a terminal, only what has no default is asked: the project name, the platform, the publisher, and any template question without a default. Every other value is shown with its default under one question, "Customize the defaults?"; Yes asks them one by one. A question answered by an option is not asked. With `--yes`, or without a terminal, nothing is asked: options and defaults are taken, and a missing required answer stops the CLI. `saveslot-connector platforms` lists the platforms; `saveslot-connector --help` lists the options.
 
 ### 2. What the CLI asks
 
@@ -243,7 +243,7 @@ The common questions first, then the platform's own. Every answer, typed or give
 
 | Question | Argument | Validation | Default |
 |---|---|---|---|
-| Project name | The first argument: `slsource create <name>` | Starts with a letter; letters, digits and `-`; at most 50 | None; required |
+| Project name | The first argument: `saveslot-connector create <name>` | Starts with a letter; letters, digits and `-`; at most 50 | None; required |
 | Platform | `--platform` | `android` / `ios` / `flutter` / `react-native` | None; required |
 | Publisher | `--publisher` | Not empty; none of `< > & " ' \ $` or a backtick | None; required |
 | Display name | `--display-name` | Not empty, at most 50; none of those characters; not starting with `@` or `?` | The project name |
@@ -297,7 +297,7 @@ The questions are not written into the CLI: they come from the `saveslot-templat
 ### 3. What the CLI does
 
 1. Takes the options, and asks the project name, the platform and the publisher when no option gives them.
-2. Creates a staging directory beside the target (`.<name>.slsource-<pid>`) with a minimal `package.json`, and runs `npm install` of the platform package in it: the one `--from` names, else the template beside the CLI, else `@fluxvita/saveslot-connector-<platform>@latest`. The platform package is now a dependency of the project, and the SDK is in `node_modules/`.
+2. Creates a staging directory beside the target (`.<name>.saveslot-connector-<pid>`) with a minimal `package.json`, and runs `npm install` of the platform package in it: the one `--from` names, else the template beside the CLI, else `@fluxvita/saveslot-connector-<platform>@latest`. The platform package is now a dependency of the project, and the SDK is in `node_modules/`.
 3. Reads the package's `saveslot-template.json` and asks its questions as described above.
 4. Copies the template from `node_modules/@fluxvita/saveslot-connector-<platform>/` into the staging directory, following `saveslot-template.json`:
    - Only the template is copied; the SDK (`sdk/`, `Sources/`, `lib/`) is not.
@@ -312,7 +312,7 @@ When a step fails, or on Ctrl-C, the staging directory is removed: nothing half-
 
 ### 4. What a created project looks like
 
-For Android, `slsource create Health --platform android --package com.acme.health` gives:
+For Android, `saveslot-connector create Health --platform android --package com.acme.health` gives:
 
 ```
 Health/
@@ -419,11 +419,11 @@ The values a declaration can use: `projectName`; `projectSlug` (lower case, lett
 
 ## The saveslot CLI
 
-The `source` commands are **independent of saveslot**: they are implemented and released here (`@fluxvita/source`). saveslot is to add a thin forward (planned; not in saveslot yet):
+The `source` commands are **independent of saveslot**: they are implemented and released here (`@fluxvita/saveslot-connector-cli`). saveslot is to add a thin forward (planned; not in saveslot yet):
 
 ```
 saveslot source <args...>
-  ⇒ npx --yes @fluxvita/source@<the version matching this saveslot> <args...>
+  ⇒ npx --yes @fluxvita/saveslot-connector-cli@<the version matching this saveslot> <args...>
 ```
 
 - Arguments are passed on as they are and the exit code is returned as it is; saveslot neither parses nor validates any `source` argument.
@@ -506,7 +506,7 @@ Those of connector-ts, plus one:
 
 ## Open questions
 
-- [ ] Repository and package names: are `saveslot-connector-sdks`, `@fluxvita/saveslot-connector-<platform>`, and `@fluxvita/source` with the command `slsource`, final?
+- [x] Repository and package names: are they final? **Yes**: `saveslot-connector-sdks`, `@fluxvita/saveslot-connector-<platform>`, and `@fluxvita/saveslot-connector-cli` with the command `saveslot-connector` (the CLI was `@fluxvita/source` before its first release, a name that said nothing about saveslot or connectors).
 - [x] Does the React Native SDK reuse connector-ts directly, or is it translated item by item too? **Directly**: a React Native app uses connector-ts, and the React Native package holds only the template ([decision record](docs/zh-CN/process/decisions/react-native-template-package.md)).
 - [x] Is Flutter wanted (connector-ts's `ConnectorPlatform` already has `Flutter`)? **Yes**: `flutter/`.
 - [ ] Does the package ship the SDK as source (built by Gradle or Xcode in place; readable and debuggable) or as built artifacts (AAR / XCFramework; more thoroughly read-only, but packaged for every architecture)? This document assumes source.

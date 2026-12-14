@@ -1,4 +1,4 @@
-// Tests for slsource: the pieces, then the whole command against a template in a temporary
+// Tests for saveslot-connector: the pieces, then the whole command against a template in a temporary
 // directory (installed with `npm install <directory>`, which needs no network).
 
 import { spawnSync } from "node:child_process";
@@ -31,7 +31,7 @@ afterEach(() => {
 });
 
 function tree(files: Record<string, string>): string {
-  const root = mkdtempSync(join(tmpdir(), "slsource-"));
+  const root = mkdtempSync(join(tmpdir(), "saveslot-connector-"));
   dirs.push(root);
   for (const [path, body] of Object.entries(files)) {
     mkdirSync(dirname(join(root, path)), { recursive: true });
@@ -230,7 +230,7 @@ describe("rendering", () => {
   });
 });
 
-describe("slsource create", () => {
+describe("saveslot-connector create", () => {
   it("creates a project from a template directory given by a relative path", () => {
     const work = tree({});
     const pkg = fakePackage();

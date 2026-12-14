@@ -1,4 +1,4 @@
-// `slsource create <name> --platform <platform>`: a connector project from a platform package's
+// `saveslot-connector create <name> --platform <platform>`: a connector project from a platform package's
 // template. Everything happens in a staging directory beside the target, so nothing half-made is
 // left when a step fails, and the paths npm records relative to the project stay right once the
 // staging directory becomes the project.
@@ -103,7 +103,7 @@ export async function create(args: Args): Promise<void> {
     if (existsSync(target) && readdirSync(target).length > 0) {
       throw usage(`${shown(base, target)} exists and is not empty`);
     }
-    staging = join(dirname(target), `.${basename(target)}.slsource-${process.pid}`);
+    staging = join(dirname(target), `.${basename(target)}.saveslot-connector-${process.pid}`);
     mkdirSync(staging, { recursive: true });
     const projectSlug = slug(projectName);
     writeFileSync(

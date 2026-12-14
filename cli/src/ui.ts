@@ -1,4 +1,4 @@
-// What slsource shows, in the style of the Capacitor and Ionic CLIs: a question is one line
+// What saveslot-connector shows, in the style of the Capacitor and Ionic CLIs: a question is one line
 // (`? Platform › Android`, then `✔ Platform › Android` once answered), each step of the work is
 // one line with its time (`✔ Copying the template in 12.40ms`), and other messages carry a tag
 // (`[info]`, `[warn]`, `[error]`). On a terminal it asks with @clack/core (arrow-key choices,
