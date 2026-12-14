@@ -86,7 +86,8 @@ class WriteReceipt {
   /// Per op: its `outcome`, for a write by source key.
   final List<Object?> outcomes;
 
-  /// Writes by source key: how many of its ops ended each way.
+  /// Writes by source key: how many of its ops ended each way (`external_key_summary`), and, for
+  /// revokes by source key, how many took a record away (`revoked`, optional).
   final Map<String, Object?>? summary;
 
   const WriteReceipt(

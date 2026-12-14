@@ -6,7 +6,8 @@ package com.fluxvita.saveslot.connector
 // sent again under its key (and refuses other content under it as `invalid_argument` /
 // `idempotency_key_reuse`). Writes by source key end as the real service's would for a row nobody
 // else touched (created the first time, unchanged when the same, updated when not), or as `byKey`
-// says for a key. `changes` rewrites its answers on a path, as a later service would give them.
+// says for a key; a revoke by source key takes away the row its key found, and counts it in
+// `external_key_summary.revoked`. `changes` rewrites its answers on a path, as a later service would give them.
 
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -216,9 +217,19 @@ private class FakeService(
             if (done != null) return reply(200, done.second.dropLast(1) + ""","replayed":true}""")
             val keyed = req.body!!.jsonObject["ops"]!!.jsonArray.map { it.jsonObject }.filter { "external_key" in it }
             val summary = linkedMapOf("created" to 0, "updated" to 0, "unchanged" to 0, "pending" to 0, "skipped" to 0)
+            if (keyed.any { it["intent"] == JsonPrimitive("revoke") }) summary["revoked"] = 0
             val outcomes =
                 keyed.map { op ->
                     val at = JsonArray(listOf(op["table"]!!, op["external_key"]!!))
+                    if (op["intent"] == JsonPrimitive("revoke")) {
+                        // A revoke takes away the row its key found; a key with no row is absent.
+                        if (at in delivered) {
+                            delivered.remove(at)
+                            summary["revoked"] = summary.getValue("revoked") + 1
+                            return@map """{"outcome":"revoked"}"""
+                        }
+                        return@map """{"outcome":"absent"}"""
+                    }
                     val outcome =
                         byKey[op["external_key"]!!]
                             ?: when {
@@ -746,6 +757,153 @@ class ConnectorClientTest {
         val c = base(FakeService(ridesState()), MailProvider(listOf(RIDES.copy(externalKey = listOf("ride_id", "origin")), NOTES))).build()
         runBlocking { c.init() }
         assertTrue(c.initialized)
+    }
+
+    // revokes by source key
+
+    @Test
+    fun `revokes by source key, grouped by table, at most 100 to a write, with the slot's version`() {
+        val keyedNotes =
+            TableDefinition(
+                name = "notes",
+                description = "Notes keyed by their text",
+                time = TableTime.None,
+                fields = listOf(FieldDefinition("text", FieldType.TEXT, "The note")),
+                externalKey = listOf("text"),
+            )
+        val state =
+            ridesState().let { s -> s.copy(tables = listOf(s.tables[0], FakeTable("notes", listOf("text"), listOf("text")))) }
+        val service = FakeService(state)
+        val sdk = base(service, MailProvider(listOf(RIDES, keyedNotes))).build()
+        runBlocking {
+            sdk.init()
+            // Other fields are ignored; the key fields go in the key's order.
+            val rides = (0 until 150).map { Ride("r-$it", it, mapOf("note" to "ignored")) }
+            sdk.revoke(rides + listOf(Note("old", mapOf("extra" to 1))), key = "del-1", task = "清理")
+        }
+        val posts = service.posts()
+        assertEquals(
+            listOf("del-1.revoke.rides.0", "del-1.revoke.rides.1", "del-1.revoke.notes.0"),
+            posts.map { it.headers["idempotency-key"] },
+        )
+        assertEquals(listOf(100, 50, 1), posts.map { (it.body!!.jsonObject["ops"] as JsonArray).size })
+        assertEquals(listOf("清理", "清理", "清理"), posts.map { it.headers["x-task-id"] })
+        val first = posts[0].body!!.jsonObject
+        assertEquals(JsonPrimitive(2), first["sv"])
+        assertEquals(
+            json("""{"intent":"revoke","table":"mail.rides","external_key":{"origin":"app","ride_id":"r-0"}}"""),
+            first["ops"]!!.jsonArray[0],
+        )
+        assertEquals(
+            json("""{"sv":2,"ops":[{"intent":"revoke","table":"mail.notes","external_key":{"text":"old"}}]}"""),
+            posts[2].body,
+        )
+    }
+
+    @Test
+    fun `revoke without a key sends a new idempotency key each call, and the manifest id as task`() {
+        val service = FakeService(ridesState())
+        val sdk = base(service, MailProvider(listOf(RIDES, NOTES))).build()
+        runBlocking {
+            sdk.init()
+            sdk.revoke(listOf(Ride("r-1", 1)))
+            sdk.revoke(listOf(Ride("r-1", 1)))
+        }
+        val (a, b) = service.posts()
+        assertFalse(a.headers["idempotency-key"] == b.headers["idempotency-key"])
+        assertEquals("com.example.mail", a.headers["x-task-id"])
+    }
+
+    @Test
+    fun `counts each revoke once - revoked, absent, or replayed`() {
+        val service = FakeService(ridesState())
+        val sdk = base(service, MailProvider(listOf(RIDES, NOTES))).build()
+        runBlocking {
+            sdk.init()
+            sdk.write(listOf(Ride("r-1", 10), Ride("r-2", 20)))
+            val gone = listOf(Ride("r-1", 0), Ride("r-2", 0), Ride("r-3", 0))
+            assertEquals(RevokeResult(records = 3, revoked = 2, absent = 1), sdk.revoke(gone, key = "d"))
+            assertEquals(RevokeResult(records = 3, replayed = 3), sdk.revoke(gone, key = "d"))
+            // Already revoked: absent.
+            assertEquals(RevokeResult(records = 1, absent = 1), sdk.revoke(listOf(Ride("r-1", 0))))
+            // Replayed parts count all their ops, the others as the service answered.
+            val many = (0 until 150).map { Ride("x-$it", 0) }
+            sdk.revoke(many.take(100), key = "m")
+            assertEquals(RevokeResult(records = 150, absent = 50, replayed = 100), sdk.revoke(many, key = "m"))
+        }
+    }
+
+    @Test
+    fun `counts a receipt without revoked as all absent`() {
+        val service =
+            FakeService(
+                ridesState(),
+                changes =
+                    mapOf(
+                        "/v1/writes" to { b ->
+                            val summary = b["external_key_summary"]?.jsonObject
+                            if (summary == null) b else JsonObject(b + ("external_key_summary" to JsonObject(summary - "revoked")))
+                        },
+                    ),
+            )
+        val sdk = base(service, MailProvider(listOf(RIDES, NOTES))).build()
+        runBlocking {
+            sdk.init()
+            sdk.write(listOf(Ride("r-1", 10)))
+            assertEquals(RevokeResult(records = 1, absent = 1), sdk.revoke(listOf(Ride("r-1", 0))))
+        }
+    }
+
+    @Test
+    fun `revoke refuses before init, a table not declared, and a table without a source key, sending nothing`() {
+        val service = FakeService(ridesState())
+        val sdk = base(service, MailProvider(listOf(RIDES, NOTES))).build()
+        assertEquals("not_initialized", caught { sdk.revoke(listOf(Ride("r-1", 1))) }?.code)
+        runBlocking { sdk.init() }
+        val lap =
+            object : SlotRecord() {
+                override fun table() = "laps"
+
+                override fun fields() = emptyMap<String, Any?>()
+            }
+        assertEquals("unknown_table", caught { sdk.revoke(listOf(Ride("r-1", 1), lap)) }?.code)
+        val unkeyed = caught { sdk.revoke(listOf(Ride("r-1", 1), Note("hi"))) }
+        assertEquals("invalid_argument", unkeyed?.code)
+        assertEquals(mapOf("table" to "notes", "record" to 1), unkeyed?.details)
+        assertEquals("invalid_argument", caught { sdk.revoke(listOf(Ride("r-1", 1)), task = " padded ") }?.code)
+        // `<key>.revoke.rides.0` is 257 characters.
+        assertEquals("invalid_argument", caught { sdk.revoke(listOf(Ride("r-1", 1)), key = "k".repeat(242)) }?.code)
+        assertEquals(0, service.posts().size)
+    }
+
+    @Test
+    fun `revoke refuses a record without a key field, or with it null, sending nothing`() {
+        val service = FakeService(ridesState())
+        val sdk = base(service, MailProvider(listOf(RIDES, NOTES))).build()
+        runBlocking { sdk.init() }
+        val noId =
+            object : SlotRecord() {
+                override fun table() = "rides"
+
+                override fun fields() = mapOf("origin" to "app")
+            }
+        val missing = caught { sdk.revoke(listOf(Ride("r-1", 1), noId)) }
+        assertEquals("invalid_argument", missing?.code)
+        assertEquals(mapOf("table" to "rides", "record" to 1, "field" to "ride_id"), missing?.details)
+        val nulled = caught { sdk.revoke(listOf(Ride("r-1", 1, mapOf("origin" to null)))) }
+        assertEquals("invalid_argument", nulled?.code)
+        assertEquals(mapOf("table" to "rides", "record" to 0, "field" to "origin"), nulled?.details)
+        assertEquals(0, service.posts().size)
+    }
+
+    @Test
+    fun `revoke gives the records given with any error once sending has started`() {
+        val sdk = base(FakeService(ridesState(), statuses = listOf(200, 200, 200, 200, 401)), MailProvider(listOf(RIDES, NOTES))).build()
+        runBlocking { sdk.init() }
+        val error = caught { sdk.revoke((0 until 150).map { Ride("r-$it", 0) }) }
+        assertEquals("unauthenticated", error?.code)
+        assertEquals(401, error?.status)
+        assertEquals(WriteResult(records = 150), error?.written)
     }
 
     // answers from a later service

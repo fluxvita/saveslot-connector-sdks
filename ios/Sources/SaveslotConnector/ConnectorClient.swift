@@ -3,8 +3,9 @@
 // `ConnectorProvider`. `build()` makes the one instance of the process; any file reaches it with
 // `ConnectorClient.with()`. It holds the internal `SaveslotClient` and does every saveslot
 // operation through it: at `initialize()` it creates the slot the provider declares when it does
-// not exist and checks it when it does, and `write` turns the developer's `SlotRecord`s into
-// writes: inserts, or writes by source key for a table that declares one.
+// not exist and checks it when it does, `write` turns the developer's `SlotRecord`s into writes:
+// inserts, or writes by source key for a table that declares one, and `revoke` tells that the
+// source deleted records, by source key.
 
 import Foundation
 
@@ -204,6 +205,84 @@ public actor ConnectorClient {
         return result
     }
 
+    /// Tells that the source deleted these records: one revoke by source key for each, grouped by
+    /// table, at most `recordsPerWrite` to a write. Each record names its table and the values of
+    /// the table's source key (other fields are ignored). Only tables that declare a source key can
+    /// be revoked from. connector-core takes revokes by source key; the service does not yet and
+    /// refuses them.
+    ///
+    /// Before sending anything, throws `unknown_table` for a table `defineSchema` did not declare,
+    /// or `invalid_argument` for a record of a table without a source key, a record that lacks a key
+    /// field or has it null, or a key or task that cannot be sent. Once sending has started, an
+    /// error carries `written`, as for `write`; it counts only `records`.
+    ///
+    /// `key` makes a retry safe, as for `write`. Each part sends `<key>.revoke.<table>.<n>` as its
+    /// idempotency key. A record that was not there, or already revoked, is counted in `absent`.
+    /// `task` is `X-Task-Id`: what the revoke is part of; it defaults to the manifest's `id`.
+    public func revoke(_ records: [any SlotRecord], key: String? = nil, task: String? = nil)
+        async throws -> RevokeResult
+    {
+        try ready()
+        var order: [String] = []
+        var byTable: [String: (info: TableInfo, ops: [JSONValue])] = [:]
+        for (index, record) in records.enumerated() {
+            let name = record.table()
+            let lower = asciiLowercased(name)
+            guard let info = tables[lower] else {
+                throw SaveslotError("unknown_table", "the connector did not declare a table \(name)")
+            }
+            guard let tableKey = keys[lower] else {
+                throw SaveslotError(
+                    "invalid_argument",
+                    "record \(index) (table \(name)): only a table with a source key can be revoked from",
+                    details: ["table": .string(name), "record": .int(index)])
+            }
+            let fields = record.fields()
+            _ = try keyOf(fields, tableKey, table: name, index: index)
+            var externalKey: [String: JSONValue] = [:]
+            for field in tableKey { externalKey[field] = fields[field] }
+            if byTable[lower] == nil {
+                order.append(lower)
+                byTable[lower] = (info, [])
+            }
+            byTable[lower]!.ops.append([
+                "intent": "revoke", "table": .string("\(info.slot).\(info.table)"),
+                "external_key": .object(externalKey),
+            ])
+        }
+        let task = task ?? manifest.id
+        try checkHeaderText("X-Task-Id", task)
+        // Every part and its key first, every key checked, so nothing is sent when one is unusable.
+        var parts: [(info: TableInfo, ops: [JSONValue], key: String?)] = []
+        for lower in order {
+            let (info, ops) = byTable[lower]!
+            for from in stride(from: 0, to: ops.count, by: Self.recordsPerWrite) {
+                let partKey = key.map { "\($0).revoke.\(info.table).\(from / Self.recordsPerWrite)" }
+                if let partKey { try checkHeaderText("Idempotency-Key", partKey) }
+                parts.append((info, Array(ops[from..<min(from + Self.recordsPerWrite, ops.count)]), partKey))
+            }
+        }
+        var result = RevokeResult(records: records.count)
+        for (n, part) in parts.enumerated() {
+            let receipt: WriteReceipt
+            do {
+                receipt = try await client.write(
+                    ["sv": part.info.sv, "ops": .array(part.ops)],
+                    WriteOptions(idempotencyKey: part.key, task: task))
+            } catch {
+                throw partError(error, written: WriteResult(records: records.count), n: n, total: parts.count)
+            }
+            if receipt.replayed {
+                result.replayed += part.ops.count
+            } else {
+                let revoked = revokedCount(receipt)
+                result.revoked += revoked
+                result.absent += part.ops.count - revoked
+            }
+        }
+        return result
+    }
+
     private func prepare() async throws {
         let schema = try declare()
         try await createIfMissing(schema)
@@ -299,6 +378,13 @@ private func keyedOutcomes(_ receipt: WriteReceipt) -> [String: Int] {
     }
     for case let .string(o)? in receipt.outcomes where counts[o] != nil { counts[o]! += 1 }
     return counts
+}
+
+/// How many of a write's revokes by source key took a record away: `external_key_summary.revoked`.
+/// Absent, or not a whole number, is 0, as in `keyedOutcomes`.
+private func revokedCount(_ receipt: WriteReceipt) -> Int {
+    if case let .int(n)? = receipt.summary?["revoked"], n > 0 { return n }
+    return 0
 }
 
 /// Whether two lists name the same fields, regardless of order and ASCII case; nil is none.

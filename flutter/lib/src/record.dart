@@ -77,3 +77,35 @@ class WriteResult {
       'unchanged: $unchanged, awaiting: $awaiting, skipped: $skipped, replayed: $replayed, '
       'pending: $pending)';
 }
+
+/// What a `revoke` did. Each record given is counted once, in [revoked], [absent] or [replayed].
+class RevokeResult {
+  /// Records given.
+  final int records;
+
+  /// Records taken away.
+  final int revoked;
+
+  /// Records that were not there, or already revoked.
+  final int absent;
+
+  /// Records in writes already applied under the same key.
+  final int replayed;
+
+  const RevokeResult({this.records = 0, this.revoked = 0, this.absent = 0, this.replayed = 0});
+
+  @override
+  bool operator ==(Object other) =>
+      other is RevokeResult &&
+      other.records == records &&
+      other.revoked == revoked &&
+      other.absent == absent &&
+      other.replayed == replayed;
+
+  @override
+  int get hashCode => Object.hash(records, revoked, absent, replayed);
+
+  @override
+  String toString() =>
+      'RevokeResult(records: $records, revoked: $revoked, absent: $absent, replayed: $replayed)';
+}

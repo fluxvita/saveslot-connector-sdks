@@ -5,8 +5,9 @@ package com.fluxvita.saveslot.connector
 // `ConnectorProvider`. `build()` makes the one instance of the process; any file reaches it with
 // `ConnectorClient.with()`. It holds the internal `SaveslotClient` and does every saveslot
 // operation through it: at `init` it creates the slot the provider declares when it does not exist
-// and checks it when it does, and `write` turns the developer's `SlotRecord`s into writes: inserts,
-// or writes by source key for a table that declares one.
+// and checks it when it does, `write` turns the developer's `SlotRecord`s into writes: inserts,
+// or writes by source key for a table that declares one, and `revoke` tells that the source deleted
+// records, by source key.
 
 import com.fluxvita.saveslot.connector.internal.MAX_RETRIES
 import com.fluxvita.saveslot.connector.internal.NotJsonException
@@ -250,6 +251,93 @@ class ConnectorClient private constructor(
         return result
     }
 
+    /**
+     * Tells that the source deleted these records: one revoke by source key for each, grouped by
+     * table, at most [RECORDS_PER_WRITE] to a write. Each record names its table and the values of
+     * the table's source key (other fields are ignored). Only tables that declare a source key can
+     * be revoked from. connector-core takes revokes by source key; the service does not yet and
+     * refuses them.
+     *
+     * Before sending anything, throws `unknown_table` for a table `defineSchema` did not declare,
+     * or `invalid_argument` for a record of a table without a source key, a record that lacks a key
+     * field or has it null, or a key or task that cannot be sent. Once sending has started, an
+     * error carries `written`, as for [write]; it counts only `records`.
+     *
+     * @param key makes a retry safe, as for [write]. Each part sends `<key>.revoke.<table>.<n>` as
+     *   its idempotency key. A record that was not there, or already revoked, is counted in
+     *   `absent`.
+     * @param task `X-Task-Id`: what the revoke is part of; defaults to the manifest's `id`.
+     */
+    suspend fun revoke(
+        records: List<SlotRecord>,
+        key: String? = null,
+        task: String? = null,
+    ): RevokeResult {
+        ready()
+        val byTable = LinkedHashMap<TableInfo, MutableList<JsonObject>>()
+        for ((index, record) in records.withIndex()) {
+            val name = record.table()
+            val info =
+                tables[name.lowercase()]
+                    ?: throw SaveslotException("unknown_table", "the connector did not declare a table $name")
+            val tableKey =
+                keys[name.lowercase()]
+                    ?: throw SaveslotException(
+                        "invalid_argument",
+                        "record $index (table $name): only a table with a source key can be revoked from",
+                        details = mapOf("table" to name, "record" to index),
+                    )
+            val fields = fieldsJson(record.fields().filterKeys { it in tableKey }, name, index)
+            keyOf(fields, tableKey, name, index)
+            byTable.getOrPut(info) { mutableListOf() }.add(
+                buildJsonObject {
+                    put("intent", "revoke")
+                    put("table", "${info.slot}.${info.table}")
+                    put("external_key", JsonObject(tableKey.associateWith { fields.getValue(it) }))
+                },
+            )
+        }
+        val revokeTask = task ?: manifest.id
+        checkHeaderText("X-Task-Id", revokeTask)
+        // Every part and its key first, every key checked, so nothing is sent when one is unusable.
+        data class Part(
+            val info: TableInfo,
+            val ops: List<JsonElement>,
+            val key: String?,
+        )
+        val parts = mutableListOf<Part>()
+        for ((info, ops) in byTable) {
+            for ((n, chunk) in ops.chunked(RECORDS_PER_WRITE).withIndex()) {
+                val partKey = key?.let { "$it.revoke.${info.table}.$n" }
+                partKey?.let { checkHeaderText("Idempotency-Key", it) }
+                parts.add(Part(info, chunk, partKey))
+            }
+        }
+        var result = RevokeResult(records = records.size)
+        for ((n, part) in parts.withIndex()) {
+            val receipt: WriteReceipt =
+                try {
+                    client.write(
+                        buildJsonObject {
+                            put("sv", part.info.sv)
+                            put("ops", buildJsonArray { part.ops.forEach { add(it) } })
+                        },
+                        WriteOptions(idempotencyKey = part.key, task = revokeTask),
+                    )
+                } catch (e: SaveslotException) {
+                    throw partError(e, WriteResult(records = records.size), n, parts.size)
+                }
+            result =
+                if (receipt.replayed) {
+                    result.copy(replayed = result.replayed + part.ops.size)
+                } else {
+                    val revoked = revokedCount(receipt)
+                    result.copy(revoked = result.revoked + revoked, absent = result.absent + part.ops.size - revoked)
+                }
+        }
+        return result
+    }
+
     private fun declare(): DeclaredSchema = provider.defineSchema(SchemaBuilder()).declared()
 
     private suspend fun createIfMissing(schema: DeclaredSchema) {
@@ -363,6 +451,15 @@ private fun keyedOutcomes(receipt: WriteReceipt): Map<String, Int> {
         if (o != null && o in counts) counts[o] = counts.getValue(o) + 1
     }
     return counts
+}
+
+/**
+ * How many of a write's revokes by source key took a record away: `external_key_summary.revoked`.
+ * Absent, or not a whole number, is 0, as in [keyedOutcomes].
+ */
+private fun revokedCount(receipt: WriteReceipt): Int {
+    val n = (receipt.summary?.get("revoked") as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toIntOrNull()
+    return if (n != null && n > 0) n else 0
 }
 
 /** Whether two lists name the same fields, regardless of order and ASCII case; null is none. */

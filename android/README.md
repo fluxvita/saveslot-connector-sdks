@@ -50,6 +50,7 @@ val result = sdk.write(records, key = runKey)   // suspend: records as inserts; 
 | `ConnectorPlatform.Android` | `ConnectorPlatform.ANDROID` (an enum; `.value` is `"android"`) |
 | `SlotRecord.fields()` returns an object | returns `Map<String, Any?>`: text, numbers, booleans, null, lists, maps |
 | `write(records, { key, task })` | `write(records, key = …, task = …)` |
+| `revoke(records, { key, task })` | `revoke(records, key = …, task = …)` |
 | `SaveslotError` | `SaveslotException` |
 | `setFetch(fetch)` | `setHttpClient(OkHttpClient)` |
 | `User-Agent: saveslot-connector-ts/…` | `User-Agent: saveslot-connector-android/…` |
@@ -57,6 +58,12 @@ val result = sdk.write(records, key = runKey)   // suspend: records as inserts; 
 ### Writing by source key
 
 A table that declares `externalKey` (the fields that identify a record in the system it comes from, e.g. `listOf("origin", "ride_id")`) is written by that key: the first record with a key adds a row, later ones update that row, and one sent again unchanged records nothing. A change the user made in saveslot is not overwritten. `WriteResult` counts each record once: `created`, `updated`, `unchanged`, `awaiting` (waits for the user), `skipped` (the user revoked the row) or `replayed`. A record lacking a key field, or two records with the same key in one `write`, is `invalid_argument` before anything is sent; at `init`, an existing slot whose table has another key is `schema_mismatch`.
+
+### Revoking by source key
+
+`revoke(records, key = …, task = …)` tells that the source deleted records: one revoke by source key for each record, grouped by table, at most 100 to a write. Each record names its table and its source key's values; other fields are ignored. Only tables that declare a source key can be revoked from. `key` makes a retry safe, as for `write`. `RevokeResult` counts each record once: `revoked` (taken away), `absent` (not there, or already revoked) or `replayed`.
+
+connector-core takes revokes by source key; the service does not yet, and refuses them.
 
 ## Trying the demo
 

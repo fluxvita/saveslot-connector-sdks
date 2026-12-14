@@ -4,7 +4,9 @@
 // sent again under its key (and refuses other content under it as `invalid_argument` /
 // `idempotency_key_reuse`). Writes by source key end as the real service's would for a row nobody
 // else touched (created the first time, unchanged when the same, updated when not), or as `byKey`
-// says for a key. `changes` rewrites its answers on a path, as a later service would give them.
+// says for a key; a revoke by source key takes away the row its key found, and counts it in
+// `external_key_summary.revoked`. `changes` rewrites its answers on a path, as a later service would
+// give them.
 //
 // connector-ts's test of a record JSON cannot carry has no counterpart: a record's fields are
 // `JSONValue`s, so Swift refuses such a record when it is compiled.
@@ -187,8 +189,16 @@ private final class FakeService: @unchecked Sendable {
             }
             let keyed = req.body!["ops"]!.arrayValue!.filter { $0["external_key"] != nil }
             var summary = ["created": 0, "updated": 0, "unchanged": 0, "pending": 0, "skipped": 0]
+            if keyed.contains(where: { $0["intent"] == "revoke" }) { summary["revoked"] = 0 }
             let outcomes: [JSONValue] = keyed.map { op in
                 let at: JSONValue = [op["table"]!, op["external_key"]!]
+                if op["intent"] == "revoke" {
+                    // A revoke takes away the row its key found; a key with no row is absent.
+                    guard delivered[at] != nil else { return ["outcome": "absent"] }
+                    delivered[at] = nil
+                    summary["revoked"]! += 1
+                    return ["outcome": "revoked"]
+                }
                 let outcome = byKey[op["external_key"]!]
                     ?? (delivered[at] == nil ? "created" : delivered[at] == op["set"] ? "unchanged" : "updated")
                 if outcome != "skipped" && outcome != "pending" { delivered[at] = op["set"] }
@@ -615,6 +625,125 @@ private func notes(_ n: Int, _ prefix: String = "note") -> [any SlotRecord] {
         let c = try base(FakeService(ridesState()), provider: MailProvider(tables: [reordered, notes])).build()
         try await c.initialize()
         #expect(await c.initialized)
+    }
+
+    // revokes by source key
+
+    @Test func revokesBySourceKeyGroupedByTableAtMost100ToAWriteWithTheSlotsVersion() async throws {
+        let keyedNotes = TableDefinition(
+            name: "notes", description: "Notes keyed by their text", time: .none,
+            fields: [FieldDefinition("text", .text, "The note")], externalKey: ["text"])
+        var state = ridesState()
+        state.tables[1] = FakeTable(table: "notes", fields: ["text"], externalKey: ["text"])
+        let service = FakeService(state)
+        let sdk = try base(service, provider: MailProvider(tables: [rides, keyedNotes])).build()
+        try await sdk.initialize()
+        // Other fields are ignored; the key fields go in the key's order.
+        let gone: [any SlotRecord] = (0..<150).map { Ride(id: "r-\($0)", fare: $0, extra: ["note": "ignored"]) }
+        _ = try await sdk.revoke(gone + [Note(text: "old", extra: ["extra": 1])], key: "del-1", task: "清理")
+        let posts = service.posts()
+        #expect(posts.map { $0.headers["idempotency-key"] }
+            == ["del-1.revoke.rides.0", "del-1.revoke.rides.1", "del-1.revoke.notes.0"])
+        #expect(posts.map { $0.body?["ops"]?.arrayValue?.count } == [100, 50, 1])
+        #expect(posts.map { $0.headers["x-task-id"] } == ["清理", "清理", "清理"])
+        #expect(posts[0].body?["sv"] == 2)
+        #expect(posts[0].body?["ops"]?.arrayValue?[0]
+            == object(#"{"intent":"revoke","table":"mail.rides","external_key":{"origin":"app","ride_id":"r-0"}}"#))
+        #expect(posts[2].body
+            == object(#"{"sv":2,"ops":[{"intent":"revoke","table":"mail.notes","external_key":{"text":"old"}}]}"#))
+    }
+
+    @Test func revokeWithoutAKeySendsANewIdempotencyKeyEachCallAndTheManifestIdAsTask() async throws {
+        let service = FakeService(ridesState())
+        let sdk = try base(service, provider: MailProvider(tables: [rides, notes])).build()
+        try await sdk.initialize()
+        _ = try await sdk.revoke([Ride(id: "r-1", fare: 1)])
+        _ = try await sdk.revoke([Ride(id: "r-1", fare: 1)])
+        let posts = service.posts()
+        #expect(posts[0].headers["idempotency-key"] != posts[1].headers["idempotency-key"])
+        #expect(posts[0].headers["x-task-id"] == "com.example.mail")
+    }
+
+    @Test func countsEachRevokeOnceRevokedAbsentOrReplayed() async throws {
+        let sdk = try base(FakeService(ridesState()), provider: MailProvider(tables: [rides, notes])).build()
+        try await sdk.initialize()
+        _ = try await sdk.write([Ride(id: "r-1", fare: 10), Ride(id: "r-2", fare: 20)])
+        let gone = [Ride(id: "r-1", fare: 0), Ride(id: "r-2", fare: 0), Ride(id: "r-3", fare: 0)]
+        #expect(try await sdk.revoke(gone, key: "d") == RevokeResult(records: 3, revoked: 2, absent: 1))
+        #expect(try await sdk.revoke(gone, key: "d") == RevokeResult(records: 3, replayed: 3))
+        // Already revoked: absent.
+        #expect(try await sdk.revoke([Ride(id: "r-1", fare: 0)]) == RevokeResult(records: 1, absent: 1))
+        // Replayed parts count all their ops, the others as the service answered.
+        let many = (0..<150).map { Ride(id: "x-\($0)", fare: 0) }
+        _ = try await sdk.revoke(Array(many.prefix(100)), key: "m")
+        #expect(try await sdk.revoke(many, key: "m") == RevokeResult(records: 150, absent: 50, replayed: 100))
+    }
+
+    @Test func countsAReceiptWithoutRevokedAsAllAbsent() async throws {
+        let service = FakeService(ridesState(), changes: ["/v1/writes": { body in
+            guard var summary = body["external_key_summary"]?.objectValue else { return body }
+            summary["revoked"] = nil
+            var o = body.objectValue!
+            o["external_key_summary"] = .object(summary)
+            return .object(o)
+        }])
+        let sdk = try base(service, provider: MailProvider(tables: [rides, notes])).build()
+        try await sdk.initialize()
+        _ = try await sdk.write([Ride(id: "r-1", fare: 10)])
+        #expect(try await sdk.revoke([Ride(id: "r-1", fare: 0)]) == RevokeResult(records: 1, absent: 1))
+    }
+
+    @Test func revokeRefusesBeforeInitializeATableNotDeclaredAndATableWithoutASourceKeySendingNothing()
+        async throws
+    {
+        struct Lap: SlotRecord {
+            func table() -> String { "laps" }
+            func fields() -> [String: JSONValue] { [:] }
+        }
+        let service = FakeService(ridesState())
+        let sdk = try base(service, provider: MailProvider(tables: [rides, notes])).build()
+        #expect(await caught { _ = try await sdk.revoke([Ride(id: "r-1", fare: 1)]) }?.code == "not_initialized")
+        try await sdk.initialize()
+        #expect(await caught { _ = try await sdk.revoke([Ride(id: "r-1", fare: 1), Lap()]) }?.code == "unknown_table")
+        let unkeyed = await caught { _ = try await sdk.revoke([Ride(id: "r-1", fare: 1), Note(text: "hi")]) }
+        #expect(unkeyed?.code == "invalid_argument")
+        #expect(unkeyed?.details == ["table": "notes", "record": 1])
+        #expect(await caught { _ = try await sdk.revoke([Ride(id: "r-1", fare: 1)], task: " padded ") }?.code
+            == "invalid_argument")
+        // `<key>.revoke.rides.0` is 257 characters.
+        #expect(await caught {
+            _ = try await sdk.revoke([Ride(id: "r-1", fare: 1)], key: String(repeating: "k", count: 242))
+        }?.code == "invalid_argument")
+        #expect(service.posts().isEmpty)
+    }
+
+    @Test func revokeRefusesARecordWithoutAKeyFieldOrWithItNullSendingNothing() async throws {
+        struct NoId: SlotRecord {
+            func table() -> String { "rides" }
+            func fields() -> [String: JSONValue] { ["origin": "app"] }
+        }
+        let service = FakeService(ridesState())
+        let sdk = try base(service, provider: MailProvider(tables: [rides, notes])).build()
+        try await sdk.initialize()
+        let missing = await caught { _ = try await sdk.revoke([Ride(id: "r-1", fare: 1), NoId()]) }
+        #expect(missing?.code == "invalid_argument")
+        #expect(missing?.details == ["table": "rides", "record": 1, "field": "ride_id"])
+        let null = await caught { _ = try await sdk.revoke([Ride(id: "r-1", fare: 1, extra: ["origin": nil])]) }
+        #expect(null?.code == "invalid_argument")
+        #expect(null?.details == ["table": "rides", "record": 0, "field": "origin"])
+        #expect(service.posts().isEmpty)
+    }
+
+    @Test func revokeGivesTheRecordsGivenWithAnyErrorOnceSendingHasStarted() async throws {
+        let sdk = try base(
+            FakeService(ridesState(), statuses: [200, 200, 200, 200, 401]),
+            provider: MailProvider(tables: [rides, notes])
+        ).build()
+        try await sdk.initialize()
+        let error = await caught { _ = try await sdk.revoke((0..<150).map { Ride(id: "r-\($0)", fare: 0) }) }
+        #expect(error?.code == "unauthenticated")
+        #expect(error?.status == 401)
+        #expect(error?.written == WriteResult(records: 150))
     }
 
     // answers from a later service

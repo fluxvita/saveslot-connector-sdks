@@ -85,7 +85,10 @@ internal data class WriteReceipt(
     val replayed: Boolean,
     /** Per op: its `outcome`, for a write by source key. */
     val outcomes: List<JsonElement?> = emptyList(),
-    /** Writes by source key: how many of its ops ended each way. */
+    /**
+     * Writes by source key: how many of its ops ended each way (`external_key_summary`), and, for
+     * revokes by source key, how many took a record away (`revoked`, optional).
+     */
     val summary: JsonObject? = null,
 )
 
