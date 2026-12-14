@@ -1,6 +1,6 @@
 {
   "name": "@fluxvita/saveslot-connector-ios",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "The saveslot connector SDK for iOS, and the project template a connector starts from.",
   "license": "Apache-2.0",
   "repository": {

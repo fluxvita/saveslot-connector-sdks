@@ -1,6 +1,6 @@
 {
   "name": "@fluxvita/saveslot-connector-react-native",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "The project template a saveslot connector for React Native starts from. The SDK is connector-ts.",
   "license": "Apache-2.0",
   "repository": {
