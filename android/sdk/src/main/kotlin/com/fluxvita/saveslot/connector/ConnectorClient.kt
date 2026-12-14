@@ -5,9 +5,9 @@ package com.fluxvita.saveslot.connector
 // `ConnectorProvider`. `build()` makes the one instance of the process; any file reaches it with
 // `ConnectorClient.with()`. It holds the internal `SaveslotClient` and does every saveslot
 // operation through it: at `init` it creates the slot the provider declares when it does not exist,
-// and checks it and adds the tables and optional fields it lacks when it does, `write` turns the developer's `SlotRecord`s into writes: inserts,
-// or writes by source key for a table that declares one, and `revoke` tells that the source deleted
-// records, by source key.
+// and checks it and adds the tables and optional fields it lacks when it does, `write` turns the
+// developer's `SlotRecord`s into writes: inserts, or writes by source key for a table that declares
+// one, and `revoke` tells that the source deleted records, by source key.
 
 import com.fluxvita.saveslot.connector.internal.DraftReceipt
 import com.fluxvita.saveslot.connector.internal.MAX_RETRIES
