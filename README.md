@@ -467,7 +467,7 @@ The same as saveslot's, with one difference for now: CI has no macOS runner for 
 | `pnpm check` | TypeScript type check, Biome, Vitest: the CLI's unit tests and end-to-end tests against small templates, and the scripts' tests | Doc links, JSON examples. The package contents and a project created from each package are checked by `pnpm pack:<package>` and `pnpm release smoke`, which the release workflow runs |
 | `pnpm check:android` | The SDK's unit tests, building the demo | ktlint, the vectors in `fixtures/` |
 | `pnpm check:ios` | `swift test`, `xcodebuild` of the demo (needs macOS) | SwiftFormat, the vectors in `fixtures/` |
-| `pnpm check:flutter` | `dart analyze`, `dart test`, `flutter analyze` and `flutter test` of the demo | The vectors in `fixtures/` |
+| `pnpm check:flutter` | `dart pub get`, `dart analyze`, `dart test`, `flutter analyze` and `flutter test` of the demo | The vectors in `fixtures/` |
 | `pnpm check:react-native` | `npm ci` and a type check of the demo (connector-ts is tested in the saveslot repository); on macOS, `pnpm check:react-native:ios` also runs `pod install` and builds the iOS app | |
 
 - CI runs `pnpm check` on every pull request and every push to `main`, on Linux, with the quick checks (pull request title, DCO sign-off, forbidden terms, secret scanning). It does not run the platform checks yet. The author runs `pnpm check`, and the `check:<platform>` of every platform the change touches, before pushing, and pastes the result in the pull request.
