@@ -462,11 +462,11 @@ function smoke(root: string, key: PackageKey, tgz: string, build: boolean, keep:
       mkdirSync(app);
       writeFileSync(join(app, "package.json"), '{ "name": "smoke", "private": true }\n');
       run("npm", ["install", tarball], app, env);
-      const bin = join(app, "node_modules", ".bin", "slsource");
+      const bin = join(app, "node_modules", ".bin", "saveslot-connector");
       const shown = run(bin, ["--version"], app, env).trim();
       if (shown !== p.version)
-        throw new Error(`slsource --version printed ${shown}, not ${p.version}`);
-      console.log(`slsource --version: ${shown}`);
+        throw new Error(`saveslot-connector --version printed ${shown}, not ${p.version}`);
+      console.log(`saveslot-connector --version: ${shown}`);
       run(bin, ["platforms"], app, env);
       // A project from a platform template of this repository: needs no network.
       run(
@@ -488,8 +488,8 @@ function smoke(root: string, key: PackageKey, tgz: string, build: boolean, keep:
         env,
       );
       if (!existsSync(join(tmp, "project", "settings.gradle.kts")))
-        throw new Error("slsource create made no Android project");
-      console.log("slsource create made an Android project");
+        throw new Error("saveslot-connector create made no Android project");
+      console.log("saveslot-connector create made an Android project");
       return 0;
     }
 

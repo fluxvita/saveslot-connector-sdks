@@ -10,14 +10,14 @@ The SDK is a Dart package, `saveslot_connector`, in this directory: a translatio
 |---|---|
 | `lib/`, `test/` | The SDK and its tests |
 | `example/` | The demo, and the template: a Flutter app with one provider, one record type and a Sync button |
-| `saveslot-template.json` | What `slsource` asks, copies, replaces and renames when it creates a project |
+| `saveslot-template.json` | What `saveslot-connector` asks, copies, replaces and renames when it creates a project |
 
 `example/` runs as it is: `cd example && flutter run`.
 
 ## Creating a project
 
 ```sh
-slsource create Health --platform flutter
+saveslot-connector create Health --platform flutter
 ```
 
 It asks which platforms the app builds for: Android and iOS by default, any of the six Flutter supports. Only the chosen platforms' directories are created. Your answers go into every platform's files:

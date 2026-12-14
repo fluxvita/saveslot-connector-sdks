@@ -5,13 +5,13 @@
 ## 1. 改了什么
 
 1. **新增 `react-native/` 包** `@fluxvita/saveslot-connector-react-native`。它只有模板（`example/`，一个标准的 React Native 工程）和模板声明 `saveslot-template.json`，没有 SDK 代码。模板依赖 npm 上的 `@fluxvita/saveslot-connector-ts`，与任何 React Native 应用用它的方式一样。
-2. **CLI 新增平台 `react-native`**：`slsource create <名字> --platform react-native` 生成一个 React Native 连接器工程。
+2. **CLI 新增平台 `react-native`**：`saveslot-connector create <名字> --platform react-native` 生成一个 React Native 连接器工程。
 3. **模板声明的语义多一条**（兼容的扩展，已有模板不受影响）：模板根目录自带 `package.json` 时，它就是工程的 `package.json`；平台包只在创建工程时用到，创建后不留在工程的 `node_modules/` 里，CLI 为安装平台包写下的 `package-lock.json` 也不留（模板自带的留下）。
 
 ## 2. 为什么
 
 - **#5 的本意保留。** 不翻译 SDK 的理由仍然成立：connector-ts 不依赖 Node 专有的 API，React Native 能直接用，另写一份只会多一份要跟着改的代码。
-- **但没有包，就没有模板。** CLI 从平台包里读模板；React Native 没有包，`slsource create` 就生成不了 React Native 工程，开发者得自己搭工程、自己找出 connector-ts 在 React Native 上缺的运行时 API。Android、iOS、Flutter 都有一个能直接跑的起点，React Native 也该有。
+- **但没有包，就没有模板。** CLI 从平台包里读模板；React Native 没有包，`saveslot-connector create` 就生成不了 React Native 工程，开发者得自己搭工程、自己找出 connector-ts 在 React Native 上缺的运行时 API。Android、iOS、Flutter 都有一个能直接跑的起点，React Native 也该有。
 - **包里只放模板，没有第二份 SDK。** 行为仍然只有 connector-ts 一处定义；这个包的版本只随模板变。
 
 ## 3. 为什么是标准的 React Native 工程，不用 Expo

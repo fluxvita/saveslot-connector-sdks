@@ -90,7 +90,7 @@ describe("the packages", () => {
       bin: Record<string, string>;
       scripts: Record<string, string>;
     };
-    expect(cli.bin).toEqual({ slsource: "./dist/index.js" });
+    expect(cli.bin).toEqual({ "saveslot-connector": "./dist/index.js" });
     expect(cli.scripts["prepack"]).toBe("pnpm run build");
   });
 
@@ -225,10 +225,10 @@ describe("a packed package", () => {
   it("is, for the CLI, its JavaScript build and a command that runs from node_modules", () => {
     const cli = {
       ...MANIFEST,
-      name: "@fluxvita/source",
+      name: "@fluxvita/saveslot-connector-cli",
       repository: { ...MANIFEST.repository, directory: "cli" },
       files: ["dist", "README.md", "LICENSE", "NOTICE", "CHANGELOG.md"],
-      bin: { slsource: "./dist/index.js" },
+      bin: { "saveslot-connector": "./dist/index.js" },
     };
     const entries = [
       "package/package.json",
@@ -238,7 +238,7 @@ describe("a packed package", () => {
       "package/dist/index.js",
       "package/dist/args.js",
     ];
-    const expected = { name: "@fluxvita/source", version: "0.2.0" };
+    const expected = { name: "@fluxvita/saveslot-connector-cli", version: "0.2.0" };
     expect(tarballProblems("cli", entries, cli, expected)).toEqual([]);
     expect(
       tarballProblems(
@@ -250,7 +250,7 @@ describe("a packed package", () => {
           "package/NOTICE",
           "package/src/index.ts",
         ],
-        { ...cli, bin: { slsource: "./src/index.ts" } },
+        { ...cli, bin: { "saveslot-connector": "./src/index.ts" } },
         expected,
       ),
     ).toEqual([

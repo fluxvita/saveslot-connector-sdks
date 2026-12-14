@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// slsource: creates a saveslot connector project from a platform package's template.
+// saveslot-connector: creates a saveslot connector project from a platform package's template.
 // `saveslot source …` forwards here.
 
 import { readFileSync } from "node:fs";
@@ -19,17 +19,17 @@ function help(): string {
   const option = (name: string, text: string) => `  ${cmd(name.padEnd(24))}${text}`;
   return [
     "",
-    `${paint(["bgCyan", "black", "bold"], " slsource ")}  ${dim("Create saveslot connector projects")}`,
+    `${paint(["bgCyan", "black", "bold"], " saveslot-connector ")}  ${dim("Create saveslot connector projects")}`,
     "",
     title("Usage"),
-    `  ${cmd("slsource create")} ${dim("<name>")} ${cmd("--platform")} ${dim("<platform>")} ${dim("[options]")}`,
-    `  ${cmd("slsource platforms")}`,
+    `  ${cmd("saveslot-connector create")} ${dim("<name>")} ${cmd("--platform")} ${dim("<platform>")} ${dim("[options]")}`,
+    `  ${cmd("saveslot-connector platforms")}`,
     "",
     title("Options of create"),
     option("--platform <name>", PLATFORMS.map((pl) => pl.name).join(", ")),
     option("--from <source>", "Another template: a directory or a .tgz (relative to here),"),
     option("", "or a version of the platform package"),
-    option("", dim("Default: the platform's template beside slsource, else npm")),
+    option("", dim("Default: the platform's template beside saveslot-connector, else npm")),
     option("--dir <path>", `Where to create the project ${dim("(default: ./<name>)")}`),
     option("--display-name <text>", `What users see ${dim("(default: the project name)")}`),
     option("--publisher <text>", "Who publishes the connector"),
@@ -41,8 +41,8 @@ function help(): string {
     `  ${dim("Each platform adds its own options (Android: --package, --min-sdk, …; iOS: --bundle-id, --target, …).")}`,
     "",
     title("Examples"),
-    `  ${dim("$")} slsource create Health --platform android`,
-    `  ${dim("$")} slsource create Health --platform android --publisher Acme --package com.acme.health --yes`,
+    `  ${dim("$")} saveslot-connector create Health --platform android`,
+    `  ${dim("$")} saveslot-connector create Health --platform android --publisher Acme --package com.acme.health --yes`,
     "",
   ].join("\n");
 }
@@ -97,7 +97,7 @@ main(process.argv.slice(2)).then(
         e instanceof Error ? (error === undefined ? (e.stack ?? e.message) : e.message) : String(e);
       tagged("error", message);
       if (error?.exitCode === 2)
-        stderr.write(`        ${paint("dim", "See slsource --help", stderr)}\n`);
+        stderr.write(`        ${paint("dim", "See saveslot-connector --help", stderr)}\n`);
     }
     process.exit(error?.exitCode ?? 1);
   },

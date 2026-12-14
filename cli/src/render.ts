@@ -166,7 +166,7 @@ export function applyRenames(
       throw new CliError(`the template's rename[${i}]: ${from} does not exist`);
     // Through a name of its own, so the target may be inside the source (com/example/demo →
     // com/example/demo/app) or one of its parents (→ com/example).
-    const aside = join(projectDir, `.slsource-rename-${i}`);
+    const aside = join(projectDir, `.saveslot-connector-rename-${i}`);
     renameSync(source, aside);
     // Remove the directories the move emptied, up to the project.
     for (

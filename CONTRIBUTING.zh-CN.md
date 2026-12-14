@@ -58,7 +58,7 @@
    2. **Trusted publisher**：在 npmjs.com 这个包的 Settings → Trusted publishing → GitHub Actions 里填：organization `fluxvita`，repository `saveslot-connector-sdks`，workflow filename `release.yml`，environment `npm`。之后的每个版本都走工作流。
    3. **发布权限**：工作流发布过一个版本之后，把这个包的 publishing access 设为「Require two-factor authentication and disallow tokens」。
 
-这些包是 `@fluxvita/source`（`cli`）、`@fluxvita/saveslot-connector-android`、`@fluxvita/saveslot-connector-ios`、`@fluxvita/saveslot-connector-flutter` 和 `@fluxvita/saveslot-connector-react-native`。
+这些包是 `@fluxvita/saveslot-connector-cli`（`cli`）、`@fluxvita/saveslot-connector-android`、`@fluxvita/saveslot-connector-ios`、`@fluxvita/saveslot-connector-flutter` 和 `@fluxvita/saveslot-connector-react-native`。
 
 ## 在哪讨论
 
