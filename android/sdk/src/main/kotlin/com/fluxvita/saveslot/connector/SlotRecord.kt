@@ -10,8 +10,8 @@ abstract class SlotRecord {
 
     /**
      * Field name → value, written as the operation contract writes values: text for `text` and
-     * `enum`, `"5 km"` for a `quantity`, RFC 3339 text for a time. A value is text, a number, a
-     * boolean, null, a list of values or a map of text to values.
+     * `enum`, `mapOf("value" to "5", "unit" to "km")` for a `quantity`, RFC 3339 text for a time.
+     * A value is text, a number, a boolean, null, a list of values or a map of text to values.
      */
     abstract fun fields(): Map<String, Any?>
 }

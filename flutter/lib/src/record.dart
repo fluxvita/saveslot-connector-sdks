@@ -7,8 +7,8 @@ abstract class SlotRecord {
   String table();
 
   /// Field name → value, written as the operation contract writes values: text for `text` and
-  /// `enum`, `"5 km"` for a `quantity`, RFC 3339 text for a time. A value is text, a number, a
-  /// boolean, null, a list of values or a map of text to values.
+  /// `enum`, `{'value': '5', 'unit': 'km'}` for a `quantity`, RFC 3339 text for a time. A value is
+  /// text, a number, a boolean, null, a list of values or a map of text to values.
   Map<String, Object?> fields();
 }
 
