@@ -110,7 +110,7 @@ class ConnectorClient private constructor(
 
     companion object {
         /** This SDK's version, sent in `User-Agent`. */
-        const val SDK_VERSION = "0.1.0"
+        const val SDK_VERSION = "0.1.1"
 
         /** Ops in one write: more records go in several writes. */
         const val RECORDS_PER_WRITE = 100
