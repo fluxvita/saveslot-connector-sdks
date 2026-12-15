@@ -132,6 +132,20 @@ class SaveslotClientTest {
     }
 
     @Test
+    fun `a write answer needs a status that is saved or pending`() {
+        val request = writeBody("""{"sv":2,"ops":[{"intent":"insert","table":"mail.messages","set":{}}]}""")
+        for (body in listOf("""{"sv":2,"ops":[],"pending":[]}""", """{"status":"partially_saved","pending":[]}""", """{"status":1}""")) {
+            val error = caught { Fake({ reply(200, body) }).client.write(request) }
+            assertEquals(body, "bad_reply", error?.code)
+            assertEquals("the write answer has no status", error?.message)
+        }
+        for (status in listOf("saved", "pending")) {
+            val receipt = runBlocking { Fake({ reply(200, """{"status":"$status","pending":[]}""") }).client.write(request) }
+            assertEquals(status, receipt.status)
+        }
+    }
+
+    @Test
     fun `the first answer to a write with ops by source key needs external_key_summary, a replayed one does not`() {
         val keyed =
             writeBody(

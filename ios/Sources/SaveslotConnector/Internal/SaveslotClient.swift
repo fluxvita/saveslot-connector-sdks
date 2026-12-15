@@ -53,8 +53,9 @@ struct WriteOptions: Sendable {
 
 /// The parts of a write receipt the SDK reads.
 struct WriteReceipt: Sendable {
-    /// `saved` or `pending`, or a value a later service adds, passed on as it is; nil when absent.
-    let status: String?
+    /// `saved`: in effect. `pending`: some of it waits for the user. `write` refuses any other
+    /// value, or none, as connector-ts does.
+    let status: String
     /// The items the write opened for the user; absent or not a list is none.
     let pending: Int
     /// The service had already applied a write with this idempotency key.
@@ -171,6 +172,10 @@ final class SaveslotClient: Sendable {
         guard reply.objectValue != nil else {
             throw SaveslotError("bad_reply", "the write answer is not an object")
         }
+        guard let status = reply["status"]?.stringValue, status == "saved" || status == "pending"
+        else {
+            throw SaveslotError("bad_reply", "the write answer has no status")
+        }
         let replayed = reply["replayed"] == .bool(true)
         // A first receipt of a write with ops by source key counts how they ended (04-contract §5.4).
         let keyed = (request["ops"]?.arrayValue ?? []).contains { $0["external_key"] != nil }
@@ -178,7 +183,7 @@ final class SaveslotClient: Sendable {
             throw SaveslotError("bad_reply", "the write answer has no external_key_summary")
         }
         return WriteReceipt(
-            status: reply["status"]?.stringValue,
+            status: status,
             pending: reply["pending"]?.arrayValue?.count ?? 0,
             replayed: replayed,
             summary: reply["external_key_summary"]?.objectValue

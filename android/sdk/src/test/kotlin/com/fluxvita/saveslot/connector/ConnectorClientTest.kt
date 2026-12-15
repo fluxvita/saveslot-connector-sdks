@@ -1240,14 +1240,14 @@ class ConnectorClientTest {
     // answers from a later service
 
     @Test
-    fun `a field it does not know, a new status, no pending list - write goes on`() {
+    fun `a field it does not know, no pending list - write goes on`() {
         val service =
             FakeService(
                 mailState(),
                 changes =
                     mapOf(
                         "/v1/writes" to { b ->
-                            JsonObject(b - "pending" + ("status" to JsonPrimitive("partially_saved")) + ("receipt_version" to JsonPrimitive(2)))
+                            JsonObject(b - "pending" + ("receipt_version" to JsonPrimitive(2)))
                         },
                     ),
             )

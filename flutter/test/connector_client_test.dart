@@ -1603,13 +1603,12 @@ void main() {
   });
 
   group('answers from a later service', () {
-    test('a field it does not know, a new status, no pending list: write goes on', () async {
+    test('a field it does not know, no pending list: write goes on', () async {
       final service = FakeService(
         mailState(),
         changes: {
           '/v1/writes': (b) => {
             ...b..remove('pending'),
-            'status': 'partially_saved',
             'receipt_version': 2,
           },
         },

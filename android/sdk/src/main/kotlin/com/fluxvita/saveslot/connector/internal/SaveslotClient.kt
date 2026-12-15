@@ -76,10 +76,10 @@ internal data class WriteOptions(
 /** The parts of a write receipt the SDK reads. */
 internal data class WriteReceipt(
     /**
-     * `saved`: in effect. `pending`: some of it waits for the user. A value a later service adds is
-     * passed on as it is; null when absent.
+     * `saved`: in effect. `pending`: some of it waits for the user. [SaveslotClient.write] refuses
+     * any other value, or none, as connector-ts does.
      */
-    val status: String?,
+    val status: String,
     /** The items the write opened for the user; absent or not a list is none. */
     val pending: Int,
     /** The service had already applied a write with this idempotency key: this is its receipt. */
@@ -253,6 +253,10 @@ internal class SaveslotClient(
         val reply =
             call("POST", "v1/writes", request, writeHeaders(options)).asObject()
                 ?: throw SaveslotException("bad_reply", "the write answer is not an object")
+        val status = reply.text("status")
+        if (status != "saved" && status != "pending") {
+            throw SaveslotException("bad_reply", "the write answer has no status")
+        }
         val replayed = (reply["replayed"] as? JsonPrimitive)?.booleanOrNull == true
         // A first receipt of a write with ops by source key counts how they ended (04-contract §5.4).
         val keyed = (request["ops"] as? JsonArray)?.any { (it as? JsonObject)?.containsKey("external_key") == true } ?: false
@@ -260,7 +264,7 @@ internal class SaveslotClient(
             throw SaveslotException("bad_reply", "the write answer has no external_key_summary")
         }
         return WriteReceipt(
-            status = reply.text("status"),
+            status = status,
             pending = (reply["pending"] as? JsonArray)?.size ?: 0,
             replayed = replayed,
             summary = reply["external_key_summary"] as? JsonObject,
