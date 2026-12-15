@@ -1,6 +1,6 @@
 name: saveslot_connector
 description: The saveslot connector SDK for Dart and Flutter, translated from the TypeScript SDK.
-version: 0.1.0
+version: 0.1.1
 publish_to: none
 
 environment:
