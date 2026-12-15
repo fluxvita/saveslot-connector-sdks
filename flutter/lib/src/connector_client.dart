@@ -19,7 +19,7 @@ import 'saveslot_client.dart';
 import 'schema.dart';
 
 /// This SDK's version, sent in `User-Agent`.
-const String sdkVersion = '0.1.0';
+const String sdkVersion = '0.1.1';
 
 /// Ops in one write: more records go in several writes.
 const int recordsPerWrite = 100;
