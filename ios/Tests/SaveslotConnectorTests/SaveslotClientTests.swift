@@ -131,6 +131,24 @@ func askedTables(_ path: String) -> [String] {
         #expect(fake.http.seen[0].headers["x-task-id"] == "mail-sync")
     }
 
+    @Test(arguments: [
+        #"{"sv":2,"ops":[],"pending":[]}"#, #"{"status":"partially_saved","pending":[]}"#, #"{"status":1}"#,
+    ])
+    func aWriteAnswerNeedsAStatusThatIsSavedOrPending(body: String) async throws {
+        let fake = try Fake({ _ in reply(200, body) })
+        let request = object(#"{"sv":2,"ops":[{"intent":"insert","table":"mail.messages","set":{}}]}"#)
+        let error = await caught { _ = try await fake.client.write(request) }
+        #expect(error?.code == "bad_reply")
+        #expect(error?.message == "the write answer has no status")
+    }
+
+    @Test(arguments: ["saved", "pending"])
+    func aWriteAnswerSavedOrPendingIsRead(status: String) async throws {
+        let fake = try Fake({ _ in reply(200, #"{"status":"\#(status)","pending":[]}"#) })
+        let request = object(#"{"sv":2,"ops":[{"intent":"insert","table":"mail.messages","set":{}}]}"#)
+        #expect(try await fake.client.write(request).status == status)
+    }
+
     @Test func theFirstAnswerToAWriteWithOpsBySourceKeyNeedsExternalKeySummaryAReplayedOneDoesNot()
         async throws
     {

@@ -1044,11 +1044,10 @@ private func notes(_ n: Int, _ prefix: String = "note") -> [any SlotRecord] {
 
     // answers from a later service
 
-    @Test func aFieldItDoesNotKnowANewStatusNoPendingListWriteGoesOn() async throws {
+    @Test func aFieldItDoesNotKnowNoPendingListWriteGoesOn() async throws {
         let service = FakeService(mailState(), changes: ["/v1/writes": { body in
             var o = body.objectValue!
             o["pending"] = nil
-            o["status"] = "partially_saved"
             o["receipt_version"] = 2
             return .object(o)
         }])

@@ -151,6 +151,28 @@ void main() {
     expect(fake.seen[0].headers['x-task-id'], 'mail-sync');
   });
 
+  test('a write answer needs a status that is saved or pending', () async {
+    final request = {
+      'sv': 2,
+      'ops': [
+        {'intent': 'insert', 'table': 'mail.messages', 'set': <String, Object?>{}},
+      ],
+    };
+    for (final body in [
+      '{"sv":2,"ops":[],"pending":[]}',
+      '{"status":"partially_saved","pending":[]}',
+      '{"status":1}',
+    ]) {
+      final error = await caught(() => Fake((_) => Reply(200, body)).client.write(request));
+      expect(error?.code, 'bad_reply', reason: body);
+      expect(error?.message, 'the write answer has no status');
+    }
+    for (final status in ['saved', 'pending']) {
+      final fake = Fake((_) => Reply(200, '{"status":"$status","pending":[]}'));
+      expect((await fake.client.write(request)).status, status);
+    }
+  });
+
   test(
     'the first answer to a write with ops by source key needs external_key_summary, a replayed '
     'one does not',

@@ -73,9 +73,9 @@ class TableInfo {
 
 /// The parts of a write receipt the SDK reads.
 class WriteReceipt {
-  /// `saved`: in effect. `pending`: some of it waits for the user. A value a later service adds
-  /// is passed on as it is; null when absent.
-  final String? status;
+  /// `saved`: in effect. `pending`: some of it waits for the user. `write` refuses any other
+  /// value, or none, as connector-ts does.
+  final String status;
 
   /// The items the write opened for the user; absent or not a list is none.
   final int pending;
@@ -277,6 +277,10 @@ class SaveslotClient {
     if (reply is! Map<String, Object?>) {
       throw const SaveslotException('bad_reply', 'the write answer is not an object');
     }
+    final status = reply['status'];
+    if (status != 'saved' && status != 'pending') {
+      throw const SaveslotException('bad_reply', 'the write answer has no status');
+    }
     final pending = reply['pending'];
     final replayed = reply['replayed'] == true;
     final summary = reply['external_key_summary'];
@@ -289,7 +293,7 @@ class SaveslotClient {
       throw const SaveslotException('bad_reply', 'the write answer has no external_key_summary');
     }
     return WriteReceipt(
-      _text(reply['status']),
+      status as String,
       pending is List<Object?> ? pending.length : 0,
       replayed,
       summary: summary is Map<String, Object?> ? summary : null,
