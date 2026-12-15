@@ -51,7 +51,7 @@ let draftAttempts = 3
 
 public actor ConnectorClient {
     /// This SDK's version, sent in `User-Agent`.
-    public static let sdkVersion = "0.1.0"
+    public static let sdkVersion = "0.1.1"
     /// Ops in one write: more records go in several writes.
     public static let recordsPerWrite = 100
     /// The most tries `setRetries` may ask for after the first.

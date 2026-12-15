@@ -1,5 +1,0 @@
----
-"@fluxvita/saveslot-connector-ios": patch
----
-
-The `SlotRecord.fields()` doc now shows a `quantity` as a value and a unit, the form the service takes, instead of `"5 km"`, which it refuses.
