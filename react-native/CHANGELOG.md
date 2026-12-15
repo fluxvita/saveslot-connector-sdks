@@ -1,5 +1,11 @@
 # @fluxvita/saveslot-connector-react-native
 
+## 0.1.1
+
+### Patch Changes
+
+- e49c66f: The template depends on connector-ts 0.2.1, which refuses a record holding NaN or an infinity before sending it instead of sending that field as `null` and clearing the value synced before.
+
 ## 0.1.0
 
 First release on npm.
