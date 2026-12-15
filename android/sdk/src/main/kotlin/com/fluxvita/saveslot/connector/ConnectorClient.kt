@@ -13,11 +13,13 @@ import com.fluxvita.saveslot.connector.internal.DraftReceipt
 import com.fluxvita.saveslot.connector.internal.MAX_RETRIES
 import com.fluxvita.saveslot.connector.internal.NotJsonException
 import com.fluxvita.saveslot.connector.internal.RESERVED_HEADERS
+import com.fluxvita.saveslot.connector.internal.SUMMARY_COUNTS
 import com.fluxvita.saveslot.connector.internal.SaveslotClient
 import com.fluxvita.saveslot.connector.internal.TableInfo
 import com.fluxvita.saveslot.connector.internal.WriteOptions
 import com.fluxvita.saveslot.connector.internal.WriteReceipt
 import com.fluxvita.saveslot.connector.internal.checkHeaderText
+import com.fluxvita.saveslot.connector.internal.countOf
 import com.fluxvita.saveslot.connector.internal.fieldDocument
 import com.fluxvita.saveslot.connector.internal.newSlotDocument
 import com.fluxvita.saveslot.connector.internal.tableDocument
@@ -209,9 +211,10 @@ class ConnectorClient private constructor(
      * anything, throws `unknown_table` for a table `defineSchema` did not declare, or
      * `invalid_argument` for a key, task or record that cannot be sent (a record with a value JSON
      * cannot carry, such as NaN or an infinity; a record of a table with a source key that lacks a
-     * key field or has it null; two records of one table with the same source key). Once sending
-     * has started, an error carries `written`: what this call had applied before it (`key_reused`
-     * when the service refused a part because its key was used with other records).
+     * key field or has it null, or that has only its key fields; two records of one table with the
+     * same source key). Once sending has started, an error carries `written`: what this call had
+     * applied before it (`key_reused` when the service refused a part because its key was used
+     * with other records).
      *
      * A record of a table without a source key is a new row: writing it again adds it again, unless
      * the call is repeated with the same [key] within 24 hours. A record of a table with a source key
@@ -250,6 +253,7 @@ class ConnectorClient private constructor(
             keys[name.lowercase()]?.let { key ->
                 val seen = seenKeys.getOrPut(info) { mutableMapOf() }
                 val id = keyOf(fields, key, name, index)
+                checkHasValueBesidesKey(fields, key, name, index)
                 seen[id]?.let { first ->
                     throw SaveslotException(
                         "invalid_argument",
@@ -422,7 +426,7 @@ class ConnectorClient private constructor(
             throw SaveslotException(
                 "schema_pending",
                 "creating the slot ${schema.slot} waits for the user's confirmation",
-                details = mapOf("draft" to receipt.draft) + (receipt.outcome?.let { mapOf("outcome" to it) } ?: emptyMap()),
+                details = mapOf("draft" to receipt.draft),
             )
         }
     }
@@ -626,39 +630,18 @@ private fun keyedUpdate(
         put("set", JsonObject(fields.filterKeys { it !in key }))
     }
 
-/** The outcomes of writes by source key this SDK counts. */
-private val OUTCOMES = listOf("created", "updated", "unchanged", "pending", "skipped")
-
 /**
- * How a write's ops by source key ended: from `external_key_summary`, or, without it, from each
- * op's `outcome`. A count that is not a whole number is 0, an outcome this SDK does not know is
- * counted in none: a later service that adds an outcome does not make `write` fail.
+ * How a write's ops by source key ended: `external_key_summary`, which [SaveslotClient.write]
+ * checked has the five counts.
  */
-private fun keyedOutcomes(receipt: WriteReceipt): Map<String, Int> {
-    val counts = OUTCOMES.associateWith { 0 }.toMutableMap()
-    val summary = receipt.summary
-    if (summary != null) {
-        for (o in OUTCOMES) {
-            val n = (summary[o] as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toIntOrNull()
-            if (n != null && n > 0) counts[o] = n
-        }
-        return counts
-    }
-    for (outcome in receipt.outcomes) {
-        val o = (outcome as? JsonPrimitive)?.takeIf { it.isString }?.content
-        if (o != null && o in counts) counts[o] = counts.getValue(o) + 1
-    }
-    return counts
-}
+private fun keyedOutcomes(receipt: WriteReceipt): Map<String, Int> =
+    SUMMARY_COUNTS.associateWith { countOf(receipt.summary?.get(it)) ?: 0 }
 
 /**
  * How many of a write's revokes by source key took a record away: `external_key_summary.revoked`.
- * Absent, or not a whole number, is 0, as in [keyedOutcomes].
+ * Absent, or not a count, is 0.
  */
-private fun revokedCount(receipt: WriteReceipt): Int {
-    val n = (receipt.summary?.get("revoked") as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toIntOrNull()
-    return if (n != null && n > 0) n else 0
-}
+private fun revokedCount(receipt: WriteReceipt): Int = countOf(receipt.summary?.get("revoked")) ?: 0
 
 /** Whether two lists name the same fields, regardless of order and ASCII case; null is none. */
 private fun sameFields(
@@ -698,6 +681,26 @@ private fun keyOf(
             }
         }
     return JsonArray(values).toString()
+}
+
+/**
+ * A record of a table with a source key must have a field to write besides its key fields: its op
+ * would have an empty `set`, which the service refuses (`invalid_argument`, `malformed`) after the
+ * parts before it have taken effect. A field whose value is null is a value to write.
+ */
+private fun checkHasValueBesidesKey(
+    fields: JsonObject,
+    key: List<String>,
+    table: String,
+    index: Int,
+) {
+    if (fields.keys.any { it !in key }) return
+    throw SaveslotException(
+        "invalid_argument",
+        "record $index (table $table) has only its source key fields: give at least one other " +
+            "field to write",
+        details = mapOf("table" to table, "record" to index),
+    )
 }
 
 /**

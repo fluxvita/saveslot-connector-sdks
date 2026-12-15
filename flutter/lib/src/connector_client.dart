@@ -200,9 +200,10 @@ class ConnectorClient {
   /// anything, throws `unknown_table` for a table `defineSchema` did not declare, or
   /// `invalid_argument` for a key, task or record that cannot be sent (a record with a value JSON
   /// cannot carry, such as NaN or an infinity; a record of a table with a source key that lacks a
-  /// key field or has it null; two records of one table with the same source key). Once sending
-  /// has started, an error carries `written`: what this call had applied before it (`key_reused`
-  /// when the service refused a part because its key was used with other records).
+  /// key field or has it null, or that has only its key fields; two records of one table with the
+  /// same source key). Once sending has started, an error carries `written`: what this call had
+  /// applied before it (`key_reused` when the service refused a part because its key was used
+  /// with other records).
   ///
   /// A record of a table without a source key is a new row: writing it again adds it again, unless
   /// the call is repeated with the same [key] within 24 hours. A record of a table with a source
@@ -234,6 +235,7 @@ class ConnectorClient {
       if (key != null) {
         final seen = seenKeys[info] ??= {};
         final id = _keyOf(fields, key, name, index);
+        _checkHasValueBesidesKey(fields, key, name, index);
         final first = seen[id];
         if (first != null) {
           throw SaveslotException(
@@ -409,7 +411,7 @@ class ConnectorClient {
       throw SaveslotException(
         'schema_pending',
         "creating the slot ${schema.slot} waits for the user's confirmation",
-        details: {'draft': receipt.draft, 'outcome': ?receipt.outcome},
+        details: {'draft': receipt.draft},
       );
     }
   }
@@ -625,42 +627,15 @@ Map<String, Object?> _keyedUpdate(String table, List<String> key, Map<String, Ob
   },
 };
 
-/// The outcomes of writes by source key this SDK counts.
-const _outcomes = ['created', 'updated', 'unchanged', 'pending', 'skipped'];
-
-/// JavaScript's `Number.MAX_SAFE_INTEGER`: a count above it is not taken, as in connector-ts.
-const _maxSafeInteger = 9007199254740991;
-
-/// How a write's ops by source key ended: from `external_key_summary`, or, without it, from each
-/// op's `outcome`. A count that is not a whole number is 0, an outcome this SDK does not know is
-/// counted in none: a later service that adds an outcome does not make `write` fail.
-Map<String, int> _keyedOutcomes(WriteReceipt receipt) {
-  final counts = {for (final o in _outcomes) o: 0};
-  final summary = receipt.summary;
-  if (summary != null) {
-    for (final o in _outcomes) {
-      final n = summary[o];
-      // As JavaScript reads a number: 2.0 is the whole number 2.
-      if (n is num && n > 0 && n <= _maxSafeInteger && n == n.truncateToDouble()) {
-        counts[o] = n.toInt();
-      }
-    }
-    return counts;
-  }
-  for (final o in receipt.outcomes) {
-    if (o is String && counts.containsKey(o)) counts[o] = counts[o]! + 1;
-  }
-  return counts;
-}
+/// How a write's ops by source key ended: `external_key_summary`, which [SaveslotClient.write]
+/// checked has the five counts.
+Map<String, int> _keyedOutcomes(WriteReceipt receipt) => {
+  for (final c in summaryCounts) c: countOf(receipt.summary?[c]) ?? 0,
+};
 
 /// How many of a write's revokes by source key took a record away: `external_key_summary.revoked`.
-/// Absent, or not a whole number, is 0, as in [_keyedOutcomes].
-int _revokedCount(WriteReceipt receipt) {
-  final n = receipt.summary?['revoked'];
-  // As JavaScript reads a number: 2.0 is the whole number 2.
-  if (n is num && n > 0 && n <= _maxSafeInteger && n == n.truncateToDouble()) return n.toInt();
-  return 0;
-}
+/// Absent, or not a count, is 0.
+int _revokedCount(WriteReceipt receipt) => countOf(receipt.summary?['revoked']) ?? 0;
 
 /// Whether two lists name the same fields, regardless of order and ASCII case; null is none.
 bool _sameFields(List<String>? a, List<String>? b) {
@@ -692,6 +667,24 @@ String _keyOf(Map<String, Object?> fields, List<String> key, String table, int i
       },
   ];
   return jsonEncode(values);
+}
+
+/// A record of a table with a source key must have a field to write besides its key fields: its op
+/// would have an empty `set`, which the service refuses (`invalid_argument`, `malformed`) after the
+/// parts before it have taken effect. A field whose value is null is a value to write.
+void _checkHasValueBesidesKey(
+  Map<String, Object?> fields,
+  List<String> key,
+  String table,
+  int index,
+) {
+  if (fields.keys.any((f) => !key.contains(f))) return;
+  throw SaveslotException(
+    'invalid_argument',
+    'record $index (table $table) has only its source key fields: give at least one other field '
+        'to write',
+    details: {'table': table, 'record': index},
+  );
 }
 
 /// A value JSON cannot carry: one that is not text, a number, a boolean, null, a list or a map.
@@ -767,7 +760,7 @@ List<int> _namedOps(Map<String, Object?>? error) {
 
   void fromIndex(Object? i) {
     // As JavaScript's Number.isSafeInteger: 2.0 is the whole number 2.
-    if (i is num && i.isFinite && i == i.truncateToDouble() && i.abs() <= _maxSafeInteger) {
+    if (i is num && i.isFinite && i == i.truncateToDouble() && i.abs() <= maxSafeInteger) {
       found.add(i.toInt());
     }
   }

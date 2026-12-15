@@ -21,6 +21,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.doubleOrNull
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Headers
@@ -83,11 +84,10 @@ internal data class WriteReceipt(
     val pending: Int,
     /** The service had already applied a write with this idempotency key: this is its receipt. */
     val replayed: Boolean,
-    /** Per op: its `outcome`, for a write by source key. */
-    val outcomes: List<JsonElement?> = emptyList(),
     /**
      * Writes by source key: how many of its ops ended each way (`external_key_summary`), and, for
-     * revokes by source key, how many took a record away (`revoked`, optional).
+     * revokes by source key, how many took a record away (`revoked`, optional). The first receipt
+     * of a write with ops by source key always has it, with the five counts; null otherwise.
      */
     val summary: JsonObject? = null,
 )
@@ -95,8 +95,8 @@ internal data class WriteReceipt(
 /** The parts of a schema-draft receipt the SDK reads. */
 internal data class DraftReceipt(
     val draft: String,
-    /** `applied`, or `pending` when the user is to confirm; a later service may add others. */
-    val outcome: String?,
+    /** `applied`, or `pending` when the user is to confirm. */
+    val outcome: String,
 )
 
 /** A slot's schema document, to change and hand back as a draft. */
@@ -253,11 +253,16 @@ internal class SaveslotClient(
         val reply =
             call("POST", "v1/writes", request, writeHeaders(options)).asObject()
                 ?: throw SaveslotException("bad_reply", "the write answer is not an object")
+        val replayed = (reply["replayed"] as? JsonPrimitive)?.booleanOrNull == true
+        // A first receipt of a write with ops by source key counts how they ended (04-contract §5.4).
+        val keyed = (request["ops"] as? JsonArray)?.any { (it as? JsonObject)?.containsKey("external_key") == true } ?: false
+        if (!replayed && keyed && !isSummary(reply["external_key_summary"])) {
+            throw SaveslotException("bad_reply", "the write answer has no external_key_summary")
+        }
         return WriteReceipt(
             status = reply.text("status"),
             pending = (reply["pending"] as? JsonArray)?.size ?: 0,
-            replayed = (reply["replayed"] as? JsonPrimitive)?.booleanOrNull == true,
-            outcomes = (reply["ops"] as? JsonArray)?.map { it.asObject()?.get("outcome") } ?: emptyList(),
+            replayed = replayed,
             summary = reply["external_key_summary"] as? JsonObject,
         )
     }
@@ -269,8 +274,12 @@ internal class SaveslotClient(
     ): DraftReceipt {
         val body = JsonObject(mapOf("document" to document))
         val reply = call("POST", "v1/drafts", body, writeHeaders(options)).asObject()
-        val draft = reply?.text("draft") ?: throw SaveslotException("bad_reply", "the draft answer has no draft")
-        return DraftReceipt(draft, reply.text("outcome"))
+        val draft = reply?.text("draft")
+        val outcome = reply?.text("outcome")
+        if (draft == null || (outcome != "applied" && outcome != "pending")) {
+            throw SaveslotException("bad_reply", "the draft answer has no draft or outcome")
+        }
+        return DraftReceipt(draft, outcome)
     }
 
     private suspend fun call(
@@ -475,6 +484,25 @@ private fun readTable(t: JsonElement): TableInfo {
         externalKey = (o["external_key"] as? JsonArray)?.map { plain(it) },
     )
 }
+
+/** The five outcome counts of `external_key_summary`. */
+internal val SUMMARY_COUNTS = listOf("created", "updated", "unchanged", "pending", "skipped")
+
+/** Five outcome counts, each a non-negative integer. */
+private fun isSummary(s: JsonElement?): Boolean = s is JsonObject && SUMMARY_COUNTS.all { countOf(s[it]) != null }
+
+/**
+ * A count: a JSON number that is a non-negative integer JavaScript holds exactly
+ * (`Number.isSafeInteger`), as an `Int` (a larger one is capped there); null for anything else.
+ */
+internal fun countOf(e: JsonElement?): Int? {
+    val n = (e as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull ?: return null
+    if (n < 0 || n > MAX_SAFE_INTEGER || n != Math.floor(n)) return null
+    return if (n > Int.MAX_VALUE) Int.MAX_VALUE else n.toInt()
+}
+
+/** JavaScript's `Number.MAX_SAFE_INTEGER`: 2^53 - 1. */
+private const val MAX_SAFE_INTEGER = 9_007_199_254_740_991.0
 
 /** A JSON value as text, as `String(value)` gives it for text and numbers. */
 private fun plain(e: JsonElement): String = if (e is JsonPrimitive) e.content else e.toString()

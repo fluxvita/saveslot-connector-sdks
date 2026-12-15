@@ -132,6 +132,37 @@ class SaveslotClientTest {
     }
 
     @Test
+    fun `the first answer to a write with ops by source key needs external_key_summary, a replayed one does not`() {
+        val keyed =
+            writeBody(
+                """{"sv":2,"ops":[{"intent":"update","table":"mail.rides","external_key":{"ride_id":"r-1"},"set":{"fare":1}}]}""",
+            )
+        val bare = Fake({ reply(200, SAVED) })
+        val error = caught { bare.client.write(keyed) }
+        assertEquals("bad_reply", error?.code)
+        assertEquals("the write answer has no external_key_summary", error?.message)
+        val summary = """"external_key_summary":{"created":1,"updated":0,"unchanged":0,"pending":0,"skipped":0}"""
+        val counted = Fake({ reply(200, SAVED.dropLast(1) + ",$summary}") })
+        assertEquals(5, runBlocking { counted.client.write(keyed) }.summary?.size)
+        val replayed = Fake({ reply(200, SAVED.dropLast(1) + ""","replayed":true}""") })
+        assertTrue(runBlocking { replayed.client.write(keyed) }.replayed)
+    }
+
+    @Test
+    fun `a draft answer needs a draft, and an outcome that is applied or pending`() {
+        val document = writeBody("""{"slot":"mail"}""")
+        for (body in listOf("""{"draft":"dr_1"}""", """{"draft":"dr_1","outcome":"queued"}""", """{"outcome":"applied"}""")) {
+            val error = caught { Fake({ reply(200, body) }).client.submitDraft(document) }
+            assertEquals(body, "bad_reply", error?.code)
+            assertEquals("the draft answer has no draft or outcome", error?.message)
+        }
+        for (outcome in listOf("applied", "pending")) {
+            val receipt = runBlocking { Fake({ reply(200, """{"draft":"dr_1","outcome":"$outcome"}""") }).client.submitDraft(document) }
+            assertEquals(outcome, receipt.outcome)
+        }
+    }
+
+    @Test
     fun `sends a task in any Unicode, and refuses a key it cannot send before sending`() {
         val fake = Fake({ reply(200, SAVED) })
         val empty = writeBody("""{"ops":[]}""")

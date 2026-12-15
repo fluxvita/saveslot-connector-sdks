@@ -6,11 +6,12 @@
 // idempotency key, so trying it again is safe.
 //
 // Answers are read for what the SDK needs and nothing else: a field the SDK does not know is
-// ignored, a value of a field it reads that it does not know (a new `status` or `outcome`) is
-// passed on, not refused, and a field it can do without that is missing or of another shape gets a
-// default. Only an answer without what the SDK cannot work without (a slot's name and version, a
-// table's fields, a draft's ID) is `bad_reply`. So a service that adds, renames or drops a field
-// the SDK does not depend on does not break a connector built against an earlier one.
+// ignored, a value of a field it reads that it does not know (a new `status`) is passed on, not
+// refused, and a field it can do without that is missing or of another shape gets a default. Only
+// an answer without what the SDK cannot work without (a slot's name and version, a table's fields,
+// a draft's ID and its outcome, `applied` or `pending`; the counts of a write by source key) is
+// `bad_reply`. So a service that adds, renames or drops a field the SDK does not depend on does not
+// break a connector built against an earlier one.
 //
 // Header values go out as UTF-8 bytes: a task like "整理账单" is encoded, not refused, and a value
 // HTTP cannot carry is an `invalid_argument` before anything is sent, not a request tried again as
@@ -58,18 +59,17 @@ struct WriteReceipt: Sendable {
     let pending: Int
     /// The service had already applied a write with this idempotency key.
     let replayed: Bool
-    /// Per op: its `outcome`, for a write by source key.
-    let outcomes: [JSONValue?]
     /// Writes by source key: how many of its ops ended each way (`external_key_summary`), and, for
-    /// revokes by source key, how many took a record away (`revoked`, optional).
+    /// revokes by source key, how many took a record away (`revoked`, optional). The first receipt
+    /// of a write with ops by source key always has it, with the five counts; nil otherwise.
     let summary: [String: JSONValue]?
 }
 
 /// The parts of a schema-draft receipt the SDK reads.
 struct DraftReceipt: Sendable {
     let draft: String
-    /// `applied`, or `pending` when the user is to confirm; a later service may add others.
-    let outcome: String?
+    /// `applied`, or `pending` when the user is to confirm.
+    let outcome: String
 }
 
 /// Headers the SDK sets itself; extra headers may not name them.
@@ -171,11 +171,16 @@ final class SaveslotClient: Sendable {
         guard reply.objectValue != nil else {
             throw SaveslotError("bad_reply", "the write answer is not an object")
         }
+        let replayed = reply["replayed"] == .bool(true)
+        // A first receipt of a write with ops by source key counts how they ended (04-contract §5.4).
+        let keyed = (request["ops"]?.arrayValue ?? []).contains { $0["external_key"] != nil }
+        if !replayed, keyed, !isSummary(reply["external_key_summary"]) {
+            throw SaveslotError("bad_reply", "the write answer has no external_key_summary")
+        }
         return WriteReceipt(
             status: reply["status"]?.stringValue,
             pending: reply["pending"]?.arrayValue?.count ?? 0,
-            replayed: reply["replayed"] == .bool(true),
-            outcomes: (reply["ops"]?.arrayValue ?? []).map { $0["outcome"] },
+            replayed: replayed,
             summary: reply["external_key_summary"]?.objectValue
         )
     }
@@ -186,10 +191,12 @@ final class SaveslotClient: Sendable {
     {
         let reply = try await call(
             "POST", "v1/drafts", ["document": document], try writeHeaders(options))
-        guard let draft = reply["draft"]?.stringValue else {
-            throw SaveslotError("bad_reply", "the draft answer has no draft")
+        guard let draft = reply["draft"]?.stringValue,
+            let outcome = reply["outcome"]?.stringValue, outcome == "applied" || outcome == "pending"
+        else {
+            throw SaveslotError("bad_reply", "the draft answer has no draft or outcome")
         }
-        return DraftReceipt(draft: draft, outcome: reply["outcome"]?.stringValue)
+        return DraftReceipt(draft: draft, outcome: outcome)
     }
 
     /// A slot's schema document (`GET /v1/slots/{slot}/schema`), to change and hand back as a
@@ -452,5 +459,28 @@ extension Duration {
     var seconds: Double {
         let (s, atto) = components
         return Double(s) + Double(atto) / 1e18
+    }
+}
+
+/// The five outcome counts of `external_key_summary`.
+let summaryCounts = ["created", "updated", "unchanged", "pending", "skipped"]
+
+/// Five outcome counts, each a non-negative integer.
+private func isSummary(_ s: JSONValue?) -> Bool {
+    guard let o = s?.objectValue else { return false }
+    return summaryCounts.allSatisfy { countOf(o[$0]) != nil }
+}
+
+/// JavaScript's `Number.MAX_SAFE_INTEGER`: 2^53 - 1.
+private let maxSafeInteger = 9_007_199_254_740_991
+
+/// A count: a JSON number that is a non-negative integer JavaScript holds exactly
+/// (`Number.isSafeInteger`); nil for anything else.
+func countOf(_ v: JSONValue?) -> Int? {
+    switch v {
+    case let .int(n)?: return n >= 0 && n <= maxSafeInteger ? n : nil
+    case let .double(d)?:
+        return d >= 0 && d <= Double(maxSafeInteger) && d == d.rounded() ? Int(d) : nil
+    default: return nil
     }
 }

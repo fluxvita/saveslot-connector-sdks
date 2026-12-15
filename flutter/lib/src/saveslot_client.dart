@@ -83,20 +83,12 @@ class WriteReceipt {
   /// The service had already applied a write with this idempotency key: this is its receipt.
   final bool replayed;
 
-  /// Per op: its `outcome`, for a write by source key.
-  final List<Object?> outcomes;
-
   /// Writes by source key: how many of its ops ended each way (`external_key_summary`), and, for
-  /// revokes by source key, how many took a record away (`revoked`, optional).
+  /// revokes by source key, how many took a record away (`revoked`, optional). The first receipt
+  /// of a write with ops by source key always has it, with the five counts; null otherwise.
   final Map<String, Object?>? summary;
 
-  const WriteReceipt(
-    this.status,
-    this.pending,
-    this.replayed, {
-    this.outcomes = const [],
-    this.summary,
-  });
+  const WriteReceipt(this.status, this.pending, this.replayed, {this.summary});
 }
 
 /// A slot's schema document, to change and hand back as a draft.
@@ -115,8 +107,8 @@ class SlotSchema {
 class DraftReceipt {
   final String draft;
 
-  /// `applied`, or `pending` when the user is to confirm; a later service may add others.
-  final String? outcome;
+  /// `applied`, or `pending` when the user is to confirm.
+  final String outcome;
 
   const DraftReceipt(this.draft, this.outcome);
 }
@@ -286,15 +278,20 @@ class SaveslotClient {
       throw const SaveslotException('bad_reply', 'the write answer is not an object');
     }
     final pending = reply['pending'];
-    final ops = reply['ops'];
+    final replayed = reply['replayed'] == true;
     final summary = reply['external_key_summary'];
+    // A first receipt of a write with ops by source key counts how they ended (04-contract §5.4).
+    final ops = request['ops'];
+    final keyed =
+        ops is List<Object?> &&
+        ops.any((op) => op is Map<String, Object?> && op.containsKey('external_key'));
+    if (!replayed && keyed && !_isSummary(summary)) {
+      throw const SaveslotException('bad_reply', 'the write answer has no external_key_summary');
+    }
     return WriteReceipt(
       _text(reply['status']),
       pending is List<Object?> ? pending.length : 0,
-      reply['replayed'] == true,
-      outcomes: ops is List<Object?>
-          ? [for (final op in ops) op is Map<String, Object?> ? op['outcome'] : null]
-          : const [],
+      replayed,
       summary: summary is Map<String, Object?> ? summary : null,
     );
   }
@@ -309,10 +306,11 @@ class SaveslotClient {
     );
     final o = reply is Map<String, Object?> ? reply : null;
     final draft = o?['draft'];
-    if (draft is! String) {
-      throw const SaveslotException('bad_reply', 'the draft answer has no draft');
+    final outcome = o?['outcome'];
+    if (draft is! String || (outcome != 'applied' && outcome != 'pending')) {
+      throw const SaveslotException('bad_reply', 'the draft answer has no draft or outcome');
     }
-    return DraftReceipt(draft, _text(o!['outcome']));
+    return DraftReceipt(draft, outcome as String);
   }
 
   Future<Object?> _call(
@@ -514,6 +512,21 @@ TableInfo _readTable(Object? t) {
     key is List<Object?> ? [for (final k in key) _plain(k)] : null,
   );
 }
+
+/// The five outcome counts of `external_key_summary`.
+const summaryCounts = ['created', 'updated', 'unchanged', 'pending', 'skipped'];
+
+/// Five outcome counts, each a non-negative integer.
+bool _isSummary(Object? s) =>
+    s is Map<String, Object?> && summaryCounts.every((c) => countOf(s[c]) != null);
+
+/// JavaScript's `Number.MAX_SAFE_INTEGER`.
+const maxSafeInteger = 9007199254740991;
+
+/// A count: a JSON number that is a non-negative integer JavaScript holds exactly
+/// (`Number.isSafeInteger`; 2.0 is the whole number 2); null for anything else.
+int? countOf(Object? n) =>
+    n is num && n >= 0 && n <= maxSafeInteger && n == n.truncateToDouble() ? n.toInt() : null;
 
 /// A JSON value when it is text; null otherwise.
 String? _text(Object? v) => v is String ? v : null;

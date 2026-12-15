@@ -83,7 +83,7 @@ When the draft waits for the user (the service asks when a field is added to a t
 
 ### Writing by source key
 
-A table that declares `externalKey` (the fields that identify a record in the system it comes from, e.g. `["origin", "ride_id"]`) is written by that key: the first record with a key adds a row, later ones update that row, and one sent again unchanged records nothing. A change the user made in saveslot is not overwritten. `WriteResult` counts each record once: `created`, `updated`, `unchanged`, `awaiting` (waits for the user), `skipped` (the user revoked the row) or `replayed`. A record lacking a key field, or two records with the same key in one `write`, is `invalid_argument` before anything is sent; at `initialize()`, an existing slot whose table has another key is `schema_mismatch`.
+A table that declares `externalKey` (the fields that identify a record in the system it comes from, e.g. `["origin", "ride_id"]`) is written by that key: the first record with a key adds a row, later ones update that row, and one sent again unchanged records nothing. A change the user made in saveslot is not overwritten. `WriteResult` counts each record once: `created`, `updated`, `unchanged`, `awaiting` (waits for the user), `skipped` (the user revoked the row) or `replayed`. A record lacking a key field, a record with only its key fields (it would have nothing to write), or two records with the same key in one `write`, is `invalid_argument` before anything is sent; at `initialize()`, an existing slot whose table has another key is `schema_mismatch`.
 
 ### Revoking by source key
 
